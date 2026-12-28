@@ -1,6 +1,6 @@
 # Lasso
 
-An iPhone app that finds every photo of one person, tidies your camera roll and files, and keeps the photos you'd rather not see in a private vault.
+An iPhone app that finds photos of one person, tidies your camera roll and files, and keeps the photos you'd rather not see in a private vault.
 
 Written in SwiftUI. Photos are analysed on the phone, and Lasso never uploads them.
 
