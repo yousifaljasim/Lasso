@@ -32,6 +32,7 @@ struct OutOfSightApp: App {
                 FilesView().toolbar(.hidden, for: .tabBar).tag(Tabs.files)
                 VaultView().toolbar(.hidden, for: .tabBar).tag(Tabs.vault)
             }
+            .onChange(of: model.timesHidden) { Task { await library.load() } } // so Sort stops showing them
             .tint(Theme.accent)
             .environment(\.tab, $tab)
             .environment(model)
@@ -47,10 +48,10 @@ struct OutOfSightApp: App {
                 }
             }
             .alert("Something went wrong", isPresented: Binding(
-                get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })
+                get: { model.errorMessage != nil && !model.isViewing }, set: { if !$0, !model.isViewing { model.errorMessage = nil } })
             ) { Button("OK") {} } message: { Text(model.errorMessage ?? "") }
             .alert("Something went wrong", isPresented: Binding(
-                get: { (cleaner.problem ?? files.problem) != nil }, set: { if !$0 { cleaner.problem = nil; files.problem = nil } })
+                get: { (cleaner.problem ?? files.problem) != nil && !model.isViewing }, set: { if !$0, !model.isViewing { cleaner.problem = nil; files.problem = nil } })
             ) { Button("OK") {} } message: { Text(cleaner.problem ?? files.problem ?? "") }
         }
     }
@@ -75,9 +76,9 @@ enum ReviewList: CaseIterable, Identifiable {
     var hint: String {
         switch self {
         case .likely: "Untick any that aren't them, or that you want to leave alone."
-        case .check: "Tick any that are them. The most likely ones come first."
+        case .check: "Tick any that are them, including from behind. Slide across to tick several."
         case .others: "Lasso thinks these are other people. Tick any with them in, and it can look for more like those."
-        case .noFace: "Lasso couldn't see a face in these. Tick any with them in, and it can look for more like those. Ones with people in come first."
+        case .noFace: "Lasso couldn't see a face in these. Tick any with them in, and it can look for more like those."
         }
     }
 
@@ -97,110 +98,93 @@ struct ReviewView: View {
     @Environment(Library.self) private var library
     @Environment(Cleaner.self) private var cleaner
     @State private var filter = Library.Filter()
-    private let columns = [GridItem(.adaptive(minimum: 104), spacing: 6)]
+    @State private var showing = Showing.all
 
     var body: some View {
-        @Bindable var model = model
         let all = list.items(in: model)
-        let items = all.filter { library.matches($0.assetID, filter) }
-        let ticked = items.map(\.assetID).filter(model.selected.contains)
+        let items = all.filter { showing.has($0.duration) && library.matches($0.assetID, filter) }
+        let byID = Dictionary(items.map { ($0.assetID, $0) }, uniquingKeysWith: { a, _ in a })
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                if list == .likely, !items.isEmpty {
-                    TickHeader(hint: list.hint, ids: items.map(\.assetID), ticked: $model.selected)
-                } else { Text(list.hint).font(.subheadline).foregroundStyle(Theme.quiet) }
-                if model.learned != nil { LearnedCard() }
-
-                LazyVGrid(columns: columns, spacing: 6) {
-                    ForEach(items) { item in
-                        MatchCell(assetID: item.assetID, duration: item.duration, still: model.still(for: item), isSelected: model.selected.contains(item.assetID))
-                            .onTapGesture { model.toggle(item.assetID) }
-                            .contextMenu {
-                                Button(model.selected.contains(item.assetID) ? "Untick" : "Tick", systemImage: "checkmark.circle") { model.toggle(item.assetID) }
-                            } preview: { BigPhoto(id: item.assetID).frame(width: 340, height: 440) }
+                Group {
+                    if items.isEmpty { Text(list.hint).font(.subheadline).foregroundStyle(Theme.quiet) } else {
+                        TickHeader(hint: list.hint, ids: items.map(\.assetID), ticks: model.ticks)
                     }
+                    if model.learned != nil { LearnedCard() }
                 }
+                .padding(.horizontal, 10)
+                PhotoGrid(photos: items.map { GridPhoto(id: $0.assetID, date: $0.date, duration: $0.duration, copies: model.copies(of: $0.assetID).count) },
+                          ticks: model.ticks, still: { id in byID[id].flatMap(model.still) })
                 if items.isEmpty {
-                    ContentUnavailableView("Nothing here", systemImage: "face.dashed")
+                    if model.isSorting { ProgressView("Sorting your photos").frame(maxWidth: .infinity).padding(40) } else { NothingHere(showing: $showing, icon: "face.dashed") }
                 }
             }
-            .padding()
+            .padding(.horizontal, 6).padding(.vertical)
         }
         .groundStyle()
         .navigationTitle(list.title)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { FilterMenu(filter: $filter, ids: all.map(\.assetID)) }
+        .toolbar {
+            GridMenu(showing: $showing, isFiltered: filter.isOn) { FilterChoices(filter: $filter, ids: all.map(\.assetID)) }
+        }
         .task { if library.items.isEmpty { await library.load() } }
-        .safeAreaInset(edge: .bottom) {
-            let unticked = list == .likely ? model.newlyUnticked.count : 0, new = model.newlyTicked.count
-            if !ticked.isEmpty || unticked > 0 || new > 0 {
-                VStack(spacing: 10) {
+        .safeAreaInset(edge: .bottom) { ReviewBar(list: list, items: items) }
+    }
+}
+
+/// What to do with the ticked ones. On its own, so ticking a photo doesn't redraw the whole grid.
+private struct ReviewBar: View {
+    let list: ReviewList
+    let items: [Scored]
+    @Environment(AppModel.self) private var model
+    @Environment(Library.self) private var library
+    @Environment(Cleaner.self) private var cleaner
+
+    var body: some View {
+        let ticked = model.ticked(in: [items])
+        let unticked = list == .likely ? model.newlyUnticked.count : 0, new = model.newlyTicked.count
+        if !ticked.isEmpty || unticked > 0 || new > 0 {
+            VStack(spacing: 10) {
+                if model.isSorting {
+                    HStack(spacing: 10) { ProgressView(); Text("Sorting your photos") }.font(.subheadline.bold()).foregroundStyle(Theme.quiet)
+                } else {
                     if new > 0 {
-                        Button { withAnimation { model.learnFromTicked() } } label: {
+                        Button { model.learnFromTicked() } label: {
                             Label(new == 1 ? "Find more like the one I ticked" : "Find more like the \(new.formatted()) I ticked", systemImage: "sparkle.magnifyingglass")
                         }
                         .buttonStyle(BigButton(kind: .soft))
                     }
                     if unticked > 0 {
-                        Button { withAnimation { model.learnFromUnticked() } } label: {
+                        Button { model.learnFromUnticked() } label: {
                             Label(unticked == 1 ? "The one I unticked isn't them" : "The \(unticked.formatted()) I unticked aren't them", systemImage: "person.fill.xmark")
                         }
                         .buttonStyle(BigButton(kind: .soft))
                     }
-                    if !ticked.isEmpty {
-                        ActionBar(ticked: ticked, delete: {
-                            model.forget(deleted: await cleaner.delete(ticked))
-                            await library.load()
-                        }) { vault in
-                            await model.moveToVault(ticked, into: vault)
-                            await library.load() // so Sort stops showing them
-                        }
-                    }
                 }
-                .barStyle()
+                if !ticked.isEmpty {
+                    ActionBar(ticked: ticked, asksFirst: true, copies: ticked.count - items.count { model.selected.contains($0.assetID) }, delete: {
+                        model.forget(deleted: await cleaner.delete($0))
+                        await library.load()
+                    }) { model.hide($0, into: $1) }
+                }
             }
+            .barStyle()
         }
     }
 }
 
-struct MatchCell: View {
-    let assetID: String
-    /// Seconds, for videos only.
-    let duration: Double?
-    let still: Data?
-    let isSelected: Bool
+/// The play symbol and length in the corner of a video.
+struct VideoLength: View {
+    let seconds: Double
 
     var body: some View {
-        AssetThumbnail(assetID: assetID, still: still)
-            .aspectRatio(1, contentMode: .fill)
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-            .overlay {
-                if isSelected {
-                    // Roped in round the edge, clear of any faces.
-                    RoundedRectangle(cornerRadius: 11.5).rope(5).padding(2.5)
-                }
-            }
-            .overlay(alignment: .topTrailing) {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.title2)
-                    .foregroundStyle(isSelected ? Theme.onBrand : .white, isSelected ? Theme.brand : .white)
-                    .shadow(radius: 2).padding(6)
-            }
-            .overlay(alignment: .bottomLeading) {
-                if let length {
-                    Label(length, systemImage: "play.fill")
-                        .font(.caption.bold()).foregroundStyle(.white)
-                        .shadow(color: .black, radius: 2).padding(8)
-                }
-            }
-            .contentShape(Rectangle())
-            .accessibilityElement()
-            .accessibilityLabel(length.map { "Video, \($0)" } ?? "Photo")
-            .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        Label(Self.text(seconds), systemImage: "play.fill")
+            .font(.caption.bold()).foregroundStyle(.white)
+            .shadow(color: .black, radius: 2).padding(8)
     }
 
-    private var length: String? {
-        duration.map { Duration.seconds($0.rounded()).formatted(.time(pattern: $0 >= 3600 ? .hourMinuteSecond : .minuteSecond)) }
+    static func text(_ seconds: Double) -> String {
+        Duration.seconds(seconds.rounded()).formatted(.time(pattern: seconds >= 3600 ? .hourMinuteSecond : .minuteSecond))
     }
 }
 
@@ -211,28 +195,39 @@ struct AssetThumbnail: View {
     /// For videos, the frame that matched best, so you can see why it's here.
     var still: Data?
     var side: CGFloat = 300
+    /// Shows Lasso's own copy, since the original may be locked.
+    var isVault = false
     @State private var image: UIImage?
     @State private var loaded: Source?
 
-    private struct Source: Hashable { let id: String, still: Data? }
+    private struct Source: Hashable { let id: String, still: Data?, side: CGFloat }
 
     var body: some View {
-        let source = Source(id: assetID, still: still)
+        let source = Source(id: assetID, still: still, side: side)
         Color.gray.opacity(0.2)
-            .overlay { if let image { Image(uiImage: image).resizable().scaledToFill() } }
+            .overlay { if let image = image ?? (still == nil ? Thumbs.cached(assetID, side: side) : nil) { Image(uiImage: image).resizable().scaledToFill() } }
             .clipped()
             // This runs again each time it scrolls back into view, so it keeps what it already has.
             .task(id: source) {
                 guard loaded != source else { return }
-                let new = if let still { UIImage(data: still) } else { await Self.load(assetID, side: side) }
-                if let new { image = new; loaded = source } else if !Task.isCancelled { image = nil }
+                if loaded?.id != assetID { image = nil }
+                if let still {
+                    image = await UIImage(data: still)?.byPreparingForDisplay()
+                } else if let kept = Thumbs.cached(assetID, side: side) {
+                    image = kept
+                } else if isVault, let copy = await VaultCopies.image(assetID, side: side * 1.35) {
+                    Thumbs.keep(copy, assetID, side: side)
+                    image = copy
+                } else {
+                    for await new in Thumbs.load(assetID, side: side) { image = new }
+                }
+                if !Task.isCancelled, image != nil { loaded = source }
             }
     }
 
     static func load(_ id: String, side: CGFloat) async -> UIImage? {
-        let fetch = PHFetchOptions()
-        fetch.includeHiddenAssets = true
-        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: fetch).firstObject else { return nil }
-        return await PhotoLoader.load(asset, side: side, fill: true, useICloud: true)
+        var last: UIImage?
+        for await image in Thumbs.load(id, side: side) { last = image }
+        return last
     }
 }

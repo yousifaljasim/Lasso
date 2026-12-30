@@ -71,6 +71,7 @@ struct SceneryView: View {
     let side: CGFloat
     let seed: Int
     let isMoving: Bool
+    var landmark: Landmark?
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1 / 30, paused: !isMoving)) { time in
@@ -78,7 +79,7 @@ struct SceneryView: View {
                 canvas.translateBy(x: 0, y: Self.rise)
                 // Each stretch starts somewhere else in its loop, so two of the same don't move in step.
                 let clock = isMoving ? time.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 36_000) : 5
-                Painter(canvas: canvas, w: size.width, h: size.height - Self.rise, t: clock + Double(seed) * 7.3, side: side, seed: seed).draw(scenery)
+                Painter(canvas: canvas, w: size.width, h: size.height - Self.rise, t: clock + Double(seed) * 7.3, side: side, seed: seed).draw(scenery, with: landmark)
             }
         }
         .allowsHitTesting(false)
@@ -104,7 +105,16 @@ private struct Painter {
         private static func shade(_ light: UInt32, _ dark: UInt32) -> Color { Theme.shade(light, dark) }
     }
 
-    func draw(_ scenery: Scenery) {
+    func draw(_ scenery: Scenery, with landmark: Landmark?) {
+        draw(scenery)
+        guard let landmark else { return }
+        // On its own patch of ground, so it can stand in any scene.
+        let at = CGPoint(x: spot(0.13), y: 17)
+        canvas.fill(Path(ellipseIn: CGRect(x: at.x - 62, y: at.y - 9, width: 124, height: 34)), with: .color(scenery == .snow ? Paint.snow : scenery == .desert ? Paint.dune : scenery == .sea ? Paint.sand : Paint.field))
+        landmark.draw(in: canvas, at: at, size: 88, t: t)
+    }
+
+    private func draw(_ scenery: Scenery) {
         switch scenery {
         case .sea: sea()
         case .waterfall: waterfall()

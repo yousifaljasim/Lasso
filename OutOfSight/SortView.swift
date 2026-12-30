@@ -9,6 +9,7 @@ struct SortView: View {
 
     var body: some View {
         NavigationStack {
+            ScrollViewReader { page in
             ScrollView {
                 TitleHeader(title: "Sort", detail: mode == .places ? "Everywhere you've taken photos" : "Your photos, day by day")
                 VStack(alignment: .leading, spacing: 16) {
@@ -17,11 +18,13 @@ struct SortView: View {
                         NoAccess()
                     } else if library.items.isEmpty {
                         if library.isLoading { ProgressView().frame(maxWidth: .infinity).padding(40) } else { ContentUnavailableView("No photos", systemImage: "photo") }
-                    } else if mode == .places { places } else { CalendarPage { opened = Opened(title: $0, items: $1) } }
+                    } else if mode == .places { places(page) } else { CalendarPage { opened = Opened(title: $0, items: $1) } }
                 }
                 .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 24)
             }
+            .scrollDismissesKeyboard(.immediately)
             .headerPage()
+            }
             .groundStyle()
             .toolbar(.hidden, for: .navigationBar)
             .ropeTabs()
@@ -32,7 +35,7 @@ struct SortView: View {
         }
     }
 
-    @ViewBuilder private var places: some View {
+    @ViewBuilder private func places(_ page: ScrollViewProxy) -> some View {
         if !library.namesPlaces {
             VStack(spacing: 14) {
                 Image(systemName: "mappin.and.ellipse").font(.system(size: 44, weight: .bold)).foregroundStyle(Theme.accent).padding(.top, 10)
@@ -43,7 +46,7 @@ struct SortView: View {
             }
             .multilineTextAlignment(.center).frame(maxWidth: .infinity).cardStyle()
         } else {
-            if !library.places.isEmpty { RoadPage { opened = Opened(title: $0, items: $1) }.padding(.horizontal, -16) }
+            if !library.places.isEmpty { PlacesPage(jump: { page.scrollTo($0, anchor: .top) }) { opened = Opened(title: $0, items: $1) } }
             if library.isNaming { HStack(spacing: 10) { ProgressView(); Text("Finding place names") }.font(.subheadline).foregroundStyle(Theme.quiet) }
             if library.namingFailed { Button("Some places have no name yet. Try again") { library.namePlaces() }.buttonStyle(BigButton(kind: .soft)) }
             if library.places.isEmpty, !library.isNaming, !library.namingFailed { Text("None of your photos have a location saved.").foregroundStyle(Theme.quiet) }
@@ -65,7 +68,7 @@ private struct Opened: Hashable {
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
-/// Everything from one place, month or day. Nothing is ticked to start with.
+/// Everything from one place, month or day, as a plain photo library. Tap to open one, or Select to tick several.
 private struct GroupView: View {
     let title: String
     let album: String
@@ -73,49 +76,62 @@ private struct GroupView: View {
     @Environment(AppModel.self) private var model
     @Environment(Library.self) private var library
     @Environment(Cleaner.self) private var cleaner
-    @State private var ticked: Set<String> = []
+    @State private var isSelecting = false
+    @State private var picks = Picks()
     @State private var gone: Set<String> = []
     @State private var filter = Library.Filter()
+    @State private var showing = Showing.all
     @State private var swiping: SwipeSet?
-    private let columns = [GridItem(.adaptive(minimum: 104), spacing: 6)]
 
     var body: some View {
-        let left = items.filter { !gone.contains($0.id) }
-        let shown = left.map(\.id).filter { library.matches($0, filter) }
-        let chosen = shown.filter(ticked.contains)
+        // Ones on their way to the vault go straight away, and come back if you tell iOS no.
+        let left = items.filter { !gone.contains($0.id) && !model.hidingIDs.contains($0.id) && !model.vaultIDs.contains($0.id) }
+        let shown = left.filter { showing.has($0.duration) }.map(\.id).filter { library.matches($0, filter) }
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                if shown.isEmpty { ContentUnavailableView("Nothing here", systemImage: "photo") } else {
-                    Button { swiping = SwipeSet(ids: shown) } label: { Label("Swipe through \(shown.count.formatted())", systemImage: "rectangle.stack.fill") }
-                        .buttonStyle(BigButton(kind: .soft))
-                    TickHeader(hint: "Tap to tick. Hold to look closer.", ids: shown, ticked: $ticked)
-                }
-                LazyVGrid(columns: columns, spacing: 6) {
-                    ForEach(shown, id: \.self) { TickCell(id: $0, ticked: $ticked) }
-                }
-            }
-            .padding()
+            if shown.isEmpty { NothingHere(showing: $showing) }
+            PhotoGrid(photos: cleaner.grid(shown), ticks: picks.ticks, isSelecting: isSelecting, actions: .library(album: album, delete: delete, hide: { hide($0, in: $1) }))
+            .padding(.horizontal, 3)
         }
         .groundStyle()
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { FilterMenu(filter: $filter, ids: left.map(\.id)) }
-        .fullScreenCover(item: $swiping, onDismiss: dropDeleted) { SwipeView(ids: $0.ids) }
-        .safeAreaInset(edge: .bottom) {
-            if !chosen.isEmpty {
-                ActionBar(ticked: chosen, album: album, delete: {
-                    let deleted = await cleaner.delete(chosen)
-                    model.forget(deleted: deleted)
-                    await drop(deleted)
-                }) { await drop(await model.moveToVault(chosen, into: $0)) }
-                .barStyle()
+        .toolbar {
+            if isSelecting {
+                ToolbarItem(placement: .topBarTrailing) {
+                    AllButton(ids: shown, picks: picks)
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                GridMenu(showing: $showing, isFiltered: filter.isOn) {
+                    FilterChoices(filter: $filter, ids: left.map(\.id))
+                    if !isSelecting, !shown.isEmpty { Button("Swipe to keep or delete", systemImage: "rectangle.stack") { swiping = SwipeSet(ids: shown) } }
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(isSelecting ? "Done" : "Select") { isSelecting.toggle(); picks.ids = [] }.disabled(shown.isEmpty && !isSelecting)
             }
         }
+        .fullScreenCover(item: $swiping, onDismiss: dropDeleted) { SwipeView(ids: $0.ids) }
+        .safeAreaInset(edge: .bottom) {
+            if isSelecting { GroupBar(shown: shown, picks: picks, album: album, delete: { _ = await delete($0) }) { hide($0, in: $1) } }
+        }
+    }
+
+    private func delete(_ ids: [String]) async -> Set<String> {
+        let deleted = await cleaner.delete(ids)
+        model.forget(deleted: deleted)
+        await drop(deleted)
+        return deleted
+    }
+
+    private func hide(_ ids: [String], in vault: Vault.ID) {
+        picks.ids.subtract(ids)
+        model.hide(ids, into: vault)
     }
 
     private func drop(_ ids: Set<String>) async {
         guard !ids.isEmpty else { return }
-        gone.formUnion(ids); ticked.subtract(ids)
+        gone.formUnion(ids); picks.ids.subtract(ids)
         await library.load()
     }
 
@@ -126,32 +142,51 @@ private struct GroupView: View {
     }
 }
 
-/// Narrows photos down to one place or month.
-struct FilterMenu: View {
+struct AllButton: View {
+    let ids: [String]
+    let picks: Picks
+
+    var body: some View {
+        let none = picks.ids.isDisjoint(with: ids)
+        Button(none ? "All" : "None") { picks.ids = none ? Set(ids) : [] }.accessibilityLabel(none ? "Tick all" : "Untick all")
+    }
+}
+
+/// On its own, so ticking a photo doesn't redraw the whole grid.
+private struct GroupBar: View {
+    let shown: [String]
+    let picks: Picks
+    let album: String
+    let delete: ([String]) async -> Void
+    let hide: ([String], Vault.ID) -> Void
+
+    var body: some View {
+        let chosen = shown.filter(picks.ids.contains)
+        if !chosen.isEmpty { ActionBar(ticked: chosen, album: album, delete: delete, hide: hide).barStyle() }
+    }
+}
+
+/// Narrows photos down to one place or month, from inside the menu.
+struct FilterChoices: View {
     @Binding var filter: Library.Filter
     let ids: [String]
     @Environment(Library.self) private var library
 
     var body: some View {
         let choices = library.choices(for: ids)
-        Menu {
-            if choices.places.count > 1 {
-                Picker("Place", selection: $filter.place) {
-                    Text("Any place").tag(String?.none)
-                    ForEach(choices.places, id: \.self) { Text($0).tag(Optional($0)) }
-                }.pickerStyle(.menu)
-            }
-            if choices.months.count > 1 {
-                Picker("Month", selection: $filter.month) {
-                    Text("Any month").tag(Date?.none)
-                    ForEach(choices.months, id: \.self) { Text($0.formatted(.dateTime.month(.wide).year())).tag(Optional($0)) }
-                }.pickerStyle(.menu)
-            }
-            if filter.isOn { Button("Clear filter", systemImage: "xmark") { filter = .init() } }
-        } label: {
-            Label("Filter", systemImage: filter.isOn ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+        if choices.places.count > 1 {
+            Picker("Place", selection: $filter.place) {
+                Text("Any place").tag(String?.none)
+                ForEach(choices.places, id: \.self) { Text($0).tag(Optional($0)) }
+            }.pickerStyle(.menu)
         }
-        .disabled(choices.places.count < 2 && choices.months.count < 2 && !filter.isOn)
+        if choices.months.count > 1 {
+            Picker("Month", selection: $filter.month) {
+                Text("Any month").tag(Date?.none)
+                ForEach(choices.months, id: \.self) { Text($0.formatted(.dateTime.month(.wide).year())).tag(Optional($0)) }
+            }.pickerStyle(.menu)
+        }
+        if filter.isOn { Button("Any place or month", systemImage: "xmark") { filter = .init() } }
     }
 }
 
@@ -168,12 +203,26 @@ extension View {
 struct ActionBar: View {
     let ticked: [String]
     var album = ""
-    var delete: (() async -> Void)?
-    let hide: (Vault.ID) async -> Void
+    /// True where Lasso may have ticked some by itself.
+    var asksFirst = false
+    var showsCopying = true
+    /// How many of these are extra copies, which the grid shows as one.
+    var copies = 0
+    // Both get exactly the photos you were shown the count for, even if the ticks change meanwhile.
+    var delete: (([String]) async -> Void)?
+    let hide: ([String], Vault.ID) -> Void
     @Environment(AppModel.self) private var model
     @State private var hiding: Ticked?
     @State private var choosing: Ticked?
+    @State private var looking: Looking?
+    @State private var next: (() -> Void)?
     @State private var message: String?
+
+    private struct Looking: Identifiable {
+        let id = UUID()
+        let action: LookFirst.Action
+        let ids: [String]
+    }
 
     struct Ticked: Identifiable {
         let id = UUID()
@@ -183,23 +232,39 @@ struct ActionBar: View {
     var body: some View {
         VStack(spacing: 10) {
             if let message { Label(message, systemImage: "checkmark.circle.fill").font(.subheadline.bold()).foregroundStyle(Theme.accent) }
-            if let copying = model.copying { CopyProgress(copying: copying) }
-            Text("\(ticked.count.formatted()) ticked").font(.system(.subheadline, weight: .heavy)).foregroundStyle(Theme.quiet)
+            if showsCopying, let copying = model.copying { CopyProgress(copying: copying, isShort: true) }
+            Text("\(ticked.count.formatted()) ticked" + (copies > 0 ? ", including \(copies.formatted()) \(copies == 1 ? "copy" : "copies")" : "")).font(.system(.subheadline, weight: .heavy)).foregroundStyle(Theme.quiet)
             HStack(spacing: 8) {
                 Button { choosing = Ticked(ids: ticked) } label: { Label("Album", systemImage: "plus") }
                     .buttonStyle(BigButton()).accessibilityLabel("Add \(ticked.count) to an album")
-                Button { hiding = Ticked(ids: ticked) } label: { Label("Hide", systemImage: "eye.slash.fill") }
+                Button { start(.hide) } label: { Label("Hide", systemImage: "eye.slash.fill") }
                     .buttonStyle(BigButton(kind: .soft)).accessibilityLabel("Hide \(ticked.count)")
-                if let delete {
-                    Button { Task { await delete() } } label: { Label("Delete", systemImage: "trash.fill") }
+                if delete != nil {
+                    Button { start(.delete) } label: { Label("Delete", systemImage: "trash.fill") }
                         .buttonStyle(BigButton(kind: .soft)).accessibilityLabel("Delete \(ticked.count)")
                 }
             }
-            .disabled(ticked.isEmpty || model.copying != nil)
+            .disabled(ticked.isEmpty)
         }
         .onChange(of: ticked) { message = nil }
         .sheet(item: $choosing) { AlbumPicker(ids: $0.ids, name: album) { message = $0 } }
-        .sheet(item: $hiding) { VaultPicker(title: "Hide \($0.ids.count.of("item")) in", note: VaultPicker.hideNote) { id in Task { await hide(id) } } }
+        .sheet(item: $hiding) { ticked in VaultPicker(title: "Hide \(ticked.ids.count.of("item")) in", note: VaultPicker.hideNote) { hide(ticked.ids, $0) } }
+        .sheet(item: $looking, onDismiss: { next?(); next = nil }) { looking in
+            LookFirst(action: looking.action, groups: model.bySureness(looking.ids), byLasso: model.tickedByLasso(looking.ids)) { ids in
+                next = { go(looking.action, ids) }
+            }
+        }
+    }
+
+    private func start(_ action: LookFirst.Action) {
+        if asksFirst, model.tickedByLasso(ticked) > 0 { looking = Looking(action: action, ids: ticked) } else { go(action, ticked) }
+    }
+
+    private func go(_ action: LookFirst.Action, _ ids: [String]) {
+        switch action {
+        case .hide: hiding = Ticked(ids: ids)
+        case .delete: Task { await delete?(ids) }
+        }
     }
 }
 

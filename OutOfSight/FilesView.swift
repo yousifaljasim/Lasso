@@ -144,7 +144,7 @@ struct FileList: View {
             LazyVStack(alignment: .leading, spacing: 12) {
                 if isOld { Pills(options: [(6, "6 months"), (12, "1 year"), (24, "2 years")], selection: $cleaner.oldAfter) }
                 if files.isEmpty { ContentUnavailableView("Nothing here", systemImage: "checkmark.circle") } else {
-                    TickHeader(hint: isOld ? "Not changed since then. Tap one to open it." : "Tap one to open it.", ids: files.map(\.id), ticked: $ticked)
+                    TickHeader(hint: isOld ? "Not changed since then. Tap one to open it." : "Tap one to open it.", ids: files.map(\.id), ticks: Ticks($ticked))
                 }
                 ForEach(files) { FileRow(file: $0, ticked: $ticked, preview: $preview).cardStyle(padding: 10) }
             }
@@ -168,7 +168,7 @@ struct FileCopiesView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
                 if sets.isEmpty { ContentUnavailableView("No duplicates", systemImage: "checkmark.circle") } else {
-                    TickHeader(hint: "Exactly the same inside. Tick all leaves one of each.", ids: sets.flatMap { $0.dropFirst().map(\.id) }, ticked: $ticked)
+                    TickHeader(hint: "Exactly the same inside. Tick all leaves one of each.", ids: sets.flatMap { $0.dropFirst().map(\.id) }, ticks: Ticks($ticked))
                 }
                 ForEach(sets, id: \.first!.id) { set in
                     VStack(spacing: 8) {

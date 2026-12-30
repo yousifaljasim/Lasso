@@ -56,14 +56,13 @@ struct Comparison {
         notScanned = album.subtracting(scanned).count
     }
 
-    struct Side { let right: Int, wrong: Int, share: Double }
+    struct Side { let right: Int, wrong: Int }
 
     /// `wrong` is the ones you've ticked as not them. Ones both picked are taken as right.
     func score(wrong: Set<String>) -> (lasso: Side, apple: Side) {
         let mine = lassoOnly.count { !wrong.contains($0) }, theirs = appleOnly.count { !wrong.contains($0) }
-        let real = Double(max(both.count + mine + theirs, 1))
-        return (Side(right: both.count + mine, wrong: lassoOnly.count - mine, share: Double(both.count + mine) / real),
-                Side(right: both.count + theirs, wrong: appleOnly.count - theirs, share: Double(both.count + theirs) / real))
+        return (Side(right: both.count + mine, wrong: lassoOnly.count - mine),
+                Side(right: both.count + theirs, wrong: appleOnly.count - theirs))
     }
 }
 
@@ -71,8 +70,9 @@ private struct CompareResult: View {
     let album: Albums.Album
     @Environment(AppModel.self) private var model
     @State private var result: Comparison?
-    @State private var wrong: Set<String> = []
-    private let columns = [GridItem(.adaptive(minimum: 104), spacing: 6)]
+    @State private var picks = Picks()
+    private var wrong: Set<String> { picks.ids }
+    @Environment(Cleaner.self) private var cleaner
     private var key: String { "compareWrong-" + album.id }
 
     var body: some View {
@@ -91,7 +91,7 @@ private struct CompareResult: View {
         .navigationBarTitleDisplayMode(.inline)
         .task {
             guard result == nil else { return }
-            wrong = Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+            picks.ids = Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
             let id = album.id
             let inside = await Task.detached { Albums.ids(in: id) }.value
             result = Comparison(lasso: model.likely.map(\.assetID), scanned: model.scored.map(\.assetID), album: inside)
@@ -111,7 +111,7 @@ private struct CompareResult: View {
     }
 
     private func notes(_ result: Comparison) -> String {
-        var out = ["Photos they both missed aren't counted, so the real scores may be lower."]
+        var out = ["Photos they both missed aren't counted."]
         if result.notScanned > 0 { out.append("\(result.notScanned.formatted()) in the album weren't in Lasso's scan, so they're left out.") }
         if model.hasBeenTaught { out.append("Your corrections helped Lasso here, so this isn't its score on a fresh scan.") }
         return out.joined(separator: " ")
@@ -120,8 +120,8 @@ private struct CompareResult: View {
     private func side(_ name: String, _ score: Comparison.Side) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(name).font(.system(.subheadline, weight: .heavy)).foregroundStyle(Theme.quiet)
-            Text(score.share.formatted(.percent.precision(.fractionLength(0)))).font(Theme.display(.largeTitle))
-            Text("\(score.right.formatted()) right, \(score.wrong.formatted()) wrong").font(.footnote.weight(.semibold))
+            Text(score.right.formatted()).font(Theme.display(.largeTitle))
+            Text("right, \(score.wrong.formatted()) wrong").font(.footnote.weight(.semibold))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
@@ -130,8 +130,8 @@ private struct CompareResult: View {
     @ViewBuilder private func section(_ title: String, _ ids: [String]) -> some View {
         Text("\(title): \(ids.count.formatted())").font(Theme.display(.title3)).padding(.top, 6)
         if !ids.isEmpty {
-            TickHeader(hint: "Tick any that aren't them. Hold to look closer.", ids: ids, ticked: $wrong)
-            LazyVGrid(columns: columns, spacing: 6) { ForEach(ids, id: \.self) { TickCell(id: $0, ticked: $wrong) } }
+            TickHeader(hint: "Tick any that aren't them. Hold to look closer.", ids: ids, ticks: picks.ticks)
+            PhotoGrid(photos: cleaner.grid(ids), ticks: picks.ticks)
         }
     }
 }

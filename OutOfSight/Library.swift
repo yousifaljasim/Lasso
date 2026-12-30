@@ -24,6 +24,25 @@ final class Library {
         let name: String
         let items: [Item]
         var id: String { name }
+        /// Names are "City, Country", or only one of them when that's all Apple knows.
+        var city: String { country == nil ? name : name.components(separatedBy: ", ").dropLast().joined(separator: ", ") }
+        var country: String? {
+            let parts = name.components(separatedBy: ", ")
+            return parts.count > 1 ? parts.last : nil
+        }
+    }
+
+    struct Country: Identifiable {
+        let name: String
+        let places: [Group] // most photos first
+        var id: String { "country " + name }
+
+        /// Everywhere in it if the country matches, or only the places that do. Accents don't matter.
+        func matching(_ words: String) -> Country? {
+            if name.localizedStandardContains(words) { return self }
+            let found = places.filter { $0.city.localizedStandardContains(words) }
+            return found.isEmpty ? nil : Country(name: name, places: found)
+        }
     }
 
     private(set) var items: [Item] = [] // newest first
@@ -31,6 +50,8 @@ final class Library {
     private(set) var noAccess = false
     private(set) var months: [(month: Date, items: [Item])] = []
     private(set) var places: [Group] = []
+    /// The same places by country, the one with the most photos first.
+    private(set) var countries: [Country] = []
     /// The same places, with the one you were at most recently first.
     private(set) var journey: [Group] = []
     private(set) var withoutPlace = 0
@@ -124,8 +145,16 @@ final class Library {
         withoutPlace = items.count { $0.area == nil }
         places = Dictionary(grouping: items.filter { place(of: $0) != nil }) { place(of: $0)! }
             .map { Group(name: $0.key, items: $0.value) }.sorted { ($1.items.count, $0.name) < ($0.items.count, $1.name) }
+        let other = "Somewhere else"
+        countries = Dictionary(grouping: places) { $0.country ?? other }
+            .map { (country: Country(name: $0.key, places: $0.value), photos: $0.value.reduce(0) { $0 + $1.items.count }) }
+            .sorted { ($0.country.name == other ? 1 : 0, $1.photos, $0.country.name) < ($1.country.name == other ? 1 : 0, $0.photos, $1.country.name) }
+            .map(\.country)
         journey = places.sorted { ($0.items.first?.day ?? .distantPast, $1.name) > ($1.items.first?.day ?? .distantPast, $0.name) }
     }
+
+    /// The name of the place a photo was taken, if you've turned names on.
+    func placeName(_ id: String) -> String? { byID[id].flatMap(place) }
 
     private func place(of item: Item) -> String? {
         guard let name = item.area.flatMap({ names[$0.key] }), !name.isEmpty else { return nil }

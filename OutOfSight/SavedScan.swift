@@ -62,6 +62,10 @@ struct SavedScan {
         var passed: Set<String>?
         /// Unticked in an earlier scan.
         var leftOut: Set<String>?
+        /// Ticked by you, one at a time.
+        var byHand: Set<String>?
+        /// Unhidden in bulk, so being unticked doesn't mean you said no.
+        var setAside: Set<String>?
     }
 
     let plan: Plan

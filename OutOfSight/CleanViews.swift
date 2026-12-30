@@ -6,33 +6,32 @@ import SwiftUI
 struct CleanList: View {
     let category: Cleaner.Category
     @Environment(Cleaner.self) private var cleaner
-    @State private var ticked: Set<String> = []
+    @State private var picks = Picks()
     @State private var swiping: SwipeSet?
-    private let columns = [GridItem(.adaptive(minimum: 104), spacing: 6)]
+    @State private var showing = Showing.all
 
     private var hint: String {
         switch category {
-        case .screenshots: "Oldest first."
+        case .screenshots: "Screenshots and screen recordings."
         case .videos: cleaner.bytes(of: cleaner.ids(.videos)) > 0 ? "Biggest first." : "Longest first."
         default: "Out of focus, very dark or blank. Some may be that way on purpose."
         }
     }
 
     var body: some View {
-        let ids = cleaner.ids(category), chosen = ids.filter(ticked.contains)
+        let ids = cleaner.ids(category).filter { showing == .all || showing.has(cleaner.byID[$0]?.duration) }
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                if ids.isEmpty {
+                if ids.isEmpty, showing != .all {
+                    NothingHere(showing: $showing)
+                } else if ids.isEmpty {
                     ContentUnavailableView("All clear", systemImage: "checkmark.circle")
                 } else {
                     Button { swiping = SwipeSet(ids: ids) } label: { Label("Swipe through \(ids.count.formatted())", systemImage: "rectangle.stack.fill") }
                         .buttonStyle(BigButton())
-                    TickHeader(hint: hint + " Hold one to look closer.", ids: ids, ticked: $ticked)
-                    LazyVGrid(columns: columns, spacing: 6) {
-                        ForEach(ids, id: \.self) { id in
-                            TickCell(id: id, ticked: $ticked, caption: category == .bad ? cleaner.fault(id)?.rawValue : cleaner.byID[id]?.bytes?.asSize)
-                        }
-                    }
+                    TickHeader(hint: hint + " Hold one to look closer.", ids: ids, ticks: picks.ticks)
+                    PhotoGrid(photos: cleaner.grid(ids), ticks: picks.ticks, byDate: category != .videos,
+                              caption: { category == .bad ? cleaner.fault($0)?.rawValue : cleaner.byID[$0]?.bytes?.asSize })
                 }
             }
             .padding()
@@ -40,9 +39,26 @@ struct CleanList: View {
         .groundStyle()
         .navigationTitle(category.rawValue)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar { GridMenu(byDate: category != .videos, showing: category == .screenshots ? $showing : nil) }
         .fullScreenCover(item: $swiping) { SwipeView(ids: $0.ids) }
-        .safeAreaInset(edge: .bottom) { if !chosen.isEmpty { DeleteBar(ids: chosen, keep: { cleaner.keep(chosen) }) } }
+        .safeAreaInset(edge: .bottom) { CleanBar(ids: ids, picks: picks) }
     }
+}
+
+/// On its own, so ticking a photo doesn't redraw the whole grid.
+private struct CleanBar: View {
+    let ids: [String]
+    let picks: Picks
+    @Environment(Cleaner.self) private var cleaner
+
+    var body: some View {
+        let chosen = ids.filter(picks.ids.contains)
+        if !chosen.isEmpty { DeleteBar(ids: chosen, keep: { cleaner.keep(chosen) }) }
+    }
+}
+
+extension Cleaner {
+    func grid(_ ids: [String]) -> [GridPhoto] { ids.map { GridPhoto(id: $0, date: byID[$0]?.date, duration: byID[$0]?.duration) } }
 }
 
 struct SwipeSet: Identifiable {
@@ -53,38 +69,16 @@ struct SwipeSet: Identifiable {
 struct TickHeader: View {
     let hint: String
     let ids: [String]
-    @Binding var ticked: Set<String>
+    let ticks: Ticks
 
     var body: some View {
-        let none = ticked.isDisjoint(with: ids)
+        let none = !ids.contains(where: ticks.has)
         HStack(alignment: .firstTextBaseline) {
             Text(hint).font(.subheadline).foregroundStyle(Theme.quiet)
             Spacer()
-            Button(none ? "Tick all" : "Untick all") { if none { ticked.formUnion(ids) } else { ticked.subtract(ids) } }
+            Button(none ? "Tick all" : "Untick all") { ticks.set(ids, none, false) }
                 .font(.subheadline.bold()).tint(Theme.accent).fixedSize()
         }
-    }
-}
-
-/// A photo you can tick, or hold to see properly.
-struct TickCell: View {
-    let id: String
-    @Binding var ticked: Set<String>
-    var caption: String?
-    @Environment(Cleaner.self) private var cleaner
-
-    var body: some View {
-        MatchCell(assetID: id, duration: cleaner.byID[id]?.duration, still: nil, isSelected: ticked.contains(id))
-            .overlay(alignment: .topLeading) {
-                if let caption {
-                    Text(caption).font(.caption2.bold()).foregroundStyle(.white).padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(.black.opacity(0.55), in: Capsule()).padding(7)
-                }
-            }
-            .onTapGesture { if ticked.remove(id) == nil { ticked.insert(id) } }
-            .contextMenu {
-                Button(ticked.contains(id) ? "Untick" : "Tick", systemImage: "checkmark.circle") { if ticked.remove(id) == nil { ticked.insert(id) } }
-            } preview: { BigPhoto(id: id).frame(width: 340, height: 440) }
     }
 }
 
@@ -126,18 +120,17 @@ struct DeleteBar: View {
 
 struct MatchesView: View {
     @Environment(Cleaner.self) private var cleaner
-    @State private var ticked: Set<String> = []
+    @State private var picks = Picks()
+    @State private var looking: OpenPhoto?
 
     var body: some View {
         let matches = cleaner.matches
-        let chosen = matches.flatMap(\.ids).filter(ticked.contains)
-        let whole = matches.count { $0.ids.allSatisfy(ticked.contains) }
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
                 if matches.isEmpty {
                     ContentUnavailableView("All clear", systemImage: "checkmark.circle")
                 } else {
-                    TickHeader(hint: "Best is the one worth keeping. Tick all leaves those out.", ids: matches.flatMap(\.extras), ticked: $ticked)
+                    TickHeader(hint: "Best is the one worth keeping. Tick all leaves those out.", ids: matches.flatMap(\.extras), ticks: picks.ticks)
                 }
                 ForEach(matches) { card($0) }
             }
@@ -146,11 +139,8 @@ struct MatchesView: View {
         .groundStyle()
         .navigationTitle(Cleaner.Category.lookalikes.rawValue)
         .navigationBarTitleDisplayMode(.inline)
-        .safeAreaInset(edge: .bottom) {
-            if !chosen.isEmpty {
-                DeleteBar(ids: chosen, warning: whole == 0 ? nil : whole == 1 ? "In one set you've ticked every photo, so none of them would be left." : "In \(whole) sets you've ticked every photo, so none of them would be left.")
-            }
-        }
+        .viewer($looking, ticks: picks.ticks)
+        .safeAreaInset(edge: .bottom) { MatchesBar(matches: matches, picks: picks) }
     }
 
     private func card(_ match: Cleaner.Match) -> some View {
@@ -161,14 +151,15 @@ struct MatchesView: View {
                     if let date = cleaner.byID[match.id]?.date { Text(date.formatted(date: .abbreviated, time: .omitted)).font(.footnote).foregroundStyle(Theme.quiet) }
                 }
                 Spacer()
-                Button("Keep all") { withAnimation { cleaner.keep(match.ids); ticked.subtract(match.ids) } }
+                Button("Keep all") { withAnimation { cleaner.keep(match.ids); picks.ids.subtract(match.ids) } }
                     .font(.subheadline.bold()).tint(Theme.accent).frame(minHeight: 44)
             }
             .padding(.horizontal, 4)
             ScrollView(.horizontal) {
                 HStack(spacing: 6) {
                     ForEach(match.ids, id: \.self) { id in
-                        TickCell(id: id, ticked: $ticked, caption: id == match.id ? "Best" : cleaner.byID[id]?.bytes?.asSize).frame(width: 132, height: 132)
+                        PhotoCell(photo: cleaner.grid([id])[0], ticks: picks.ticks, isSelecting: true, caption: id == match.id ? "Best" : cleaner.byID[id]?.bytes?.asSize) { $looking.open(OpenPhoto(photo: id, play: $0, ids: match.ids)) }
+                            .frame(width: 132, height: 132)
                     }
                 }
             }
@@ -176,6 +167,19 @@ struct MatchesView: View {
             .clipShape(RoundedRectangle(cornerRadius: 14))
         }
         .cardStyle(padding: 12)
+    }
+}
+
+private struct MatchesBar: View {
+    let matches: [Cleaner.Match]
+    let picks: Picks
+
+    var body: some View {
+        let chosen = matches.flatMap(\.ids).filter(picks.ids.contains)
+        let whole = matches.count { $0.ids.allSatisfy(picks.ids.contains) }
+        if !chosen.isEmpty {
+            DeleteBar(ids: chosen, warning: whole == 0 ? nil : whole == 1 ? "In one set you've ticked every photo, so none of them would be left." : "In \(whole) sets you've ticked every photo, so none of them would be left.")
+        }
     }
 }
 
@@ -314,6 +318,10 @@ struct SwipeView: View {
 /// A whole photo, or a video you can play.
 struct BigPhoto: View {
     let id: String
+    /// Whether it's the one on screen. Videos pause when it isn't.
+    var isShowing = true
+    /// Starts a video straight away.
+    var playsAtOnce = false
     @State private var image: UIImage?
     @State private var asset: PHAsset?
     @State private var failed = false
@@ -339,9 +347,11 @@ struct BigPhoto: View {
         .task(id: id) {
             asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
             guard let asset else { failed = true; return }
+            if playsAtOnce, asset.mediaType == .video { play() }
             image = await PhotoLoader.load(asset, side: 1400, fill: false, useICloud: true)
             failed = image == nil
         }
+        .onChange(of: isShowing) { if !isShowing { player?.pause() } }
         .accessibilityLabel(asset?.mediaType == .video ? "Video" : "Photo")
     }
 

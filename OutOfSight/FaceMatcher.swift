@@ -92,17 +92,43 @@ enum FaceMatcher {
         /// Faces you said are someone else.
         var notThem: [FacePrint] = []
 
+        /// People they've been photographed with, such as you or a friend.
+        var others: [FacePrint] = []
+        /// Faces that are certainly them, found during the scan.
+        var sure: [FacePrint] = []
+
+        /// Closer to someone they've been photographed with than to them.
+        func isSomeoneElse(_ face: FacePrint) -> Bool {
+            let other = others.map { FaceMatcher.distance($0, face) }.min() ?? .infinity
+            return other < min(FaceMatcher.distance(average, face), examples.map { FaceMatcher.distance($0, face) }.min() ?? .infinity)
+        }
+
         /// One example is weaker evidence than the average, so it has to be a closer match.
         func distance(to face: FacePrint) -> Float {
-            let nearest = examples.map { FaceMatcher.distance($0, face) }.min() ?? .infinity
-            let blended = FaceMatcher.distance(average, face)
-            let result = min(blended, nearest + 0.1)
+            let near = Self.closest(examples, to: face, 2)
+            let nearest = near.first ?? .infinity, blended = FaceMatcher.distance(average, face)
+            // With plenty of examples, a stranger can look like one of them by chance. Two is much less likely.
+            let example = examples.count > 5 ? (near[0] + near[1]) / 2 : nearest
+            var result = min(blended, example + 0.1)
+            if sure.count >= 5 { result = min(result, Self.closest(sure, to: face, 3).reduce(0, +) / 3 + 0.16) }
+
             // Looks more like someone you ruled out than like them? Move it down a list.
             // Only a near-identical face is ruled out completely, so that one "No"
             // to a lookalike can't hide the real person.
             let ruledOut = notThem.map { FaceMatcher.distance($0, face) }.min() ?? .infinity
-            guard ruledOut < min(blended, nearest) else { return result }
-            return ruledOut < 0.2 ? max(result, 1) : result + 0.15
+            let other = others.map { FaceMatcher.distance($0, face) }.min() ?? .infinity
+            let mine = min(blended, nearest)
+            if ruledOut < min(mine, 0.2) || (other < mine && other < 0.5) { return max(result, 1) }
+            return min(ruledOut, other) < mine ? result + 0.15 : result
+        }
+
+        static func closest(_ prints: [FacePrint], to face: FacePrint, _ count: Int) -> [Float] {
+            var best: [Float] = []
+            for print in prints {
+                let d = FaceMatcher.distance(print, face)
+                if best.count < count { best.append(d); best.sort() } else if d < best[count - 1] { best[count - 1] = d; best.sort() }
+            }
+            return best
         }
     }
 

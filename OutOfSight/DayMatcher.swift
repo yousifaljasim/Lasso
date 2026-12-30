@@ -6,7 +6,11 @@ import Foundation
 /// then have in common with those: the face, the outfit, and how soon before or after.
 /// Ones that are clearly them become starting points for the next round.
 enum DayMatcher {
-    struct Match { let chance: Float }
+    struct Match {
+        let chance: Float
+        /// False when only their clothes gave them away. That's a suggestion, not a match.
+        let byFace: Bool
+    }
 
     private static let sameDay: TimeInterval = 12 * 3600
     private static let rounds = 4
@@ -15,7 +19,9 @@ enum DayMatcher {
     /// Total evidence needed. Around 92% sure if every clue were independent.
     private static let enough: Float = 2.5
     /// A face that can be seen but looks less like them than this is never matched on clothes.
-    private static let faceLimit: Float = 0.8
+    private static let faceLimit = FaceMatcher.checkCutoff
+    /// How close it has to be to their face in another photo from that day instead.
+    private static let sameFace: Float = 0.5
 
     /// Someone in a photo: a face, the clothes that go with it, or both.
     private struct Someone {
@@ -38,7 +44,7 @@ enum DayMatcher {
         var them: [Int: Someone] = [:]
         for i in photos.indices where known.contains(photos[i].assetID) {
             let closest = people[i].filter { $0.face != nil }.min { $0.distance < $1.distance }
-            if let closest, closest.distance <= FaceMatcher.checkCutoff { them[i] = closest } else if people[i].count == 1 { them[i] = people[i][0] }
+            if let closest, closest.distance <= FaceMatcher.checkCutoff { them[i] = closest } else if people[i].count == 1, people[i][0].face == nil { them[i] = people[i][0] }
         }
         // Nobody is in a photo twice, so anyone else in one with them is someone else. The ones who
         // look a bit like them, such as a sister, are worth remembering for every other day.
@@ -73,8 +79,9 @@ enum DayMatcher {
                     if total > best?.total ?? -.infinity { best = (who, total) }
                 }
                 if let best, best.total >= enough {
-                    new[i] = best.who
-                    found[photos[i].assetID] = Match(chance: 1 / (1 + exp(-best.total)))
+                    // Working outwards from a guess about clothes would pull in strangers.
+                    if best.who.face != nil { new[i] = best.who }
+                    found[photos[i].assetID] = Match(chance: 1 / (1 + exp(-best.total)), byFace: best.who.face != nil)
                 }
             }
             if new.isEmpty { break }
@@ -94,7 +101,7 @@ enum DayMatcher {
         if let f = who.face {
             // The same face later that day, in the same light with the same hair, is often far closer than your chosen photos.
             let thatDay = near.compactMap { a in them[a]!.face.map { FaceMatcher.distance(photos[a].faces[$0].print, photo.faces[f].print) } }.min() ?? .infinity
-            guard who.distance <= faceLimit || thatDay <= FaceMatcher.likelyCutoff else { return -.infinity }
+            guard who.distance <= faceLimit || (thatDay <= sameFace && who.distance < 1) else { return -.infinity }
             total += min(4, max(-3, 20 * max(0.76 - who.distance, 0.7 - thatDay)))
         }
 

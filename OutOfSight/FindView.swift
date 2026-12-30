@@ -19,9 +19,12 @@ struct FindView: View {
                     VStack(spacing: 14) {
                         if !model.isScanning { optionsRow }
                         notes
+                        if let copying = model.copying { CopyProgress(copying: copying).cardStyle() }
+                        if model.isSorting, !model.isScanning { HStack(spacing: 10) { ProgressView(); Text("Sorting your photos").font(.subheadline.bold()) }.cardStyle() }
                         if model.learned != nil { LearnedCard() }
                         if !model.checkFaces.isEmpty { quickCheck }
                         if !model.isScanning && model.total > 0 {
+                            HideEverything()
                             results
                             if !model.scored.isEmpty || model.reviewed { ScoreCard() }
                         }
@@ -113,7 +116,7 @@ struct FindView: View {
         if model.references.isEmpty { return "Who are you looking for?" }
         if model.isScanning { return "\(model.scanned.formatted()) of \(model.total.formatted()) checked" }
         if model.canCarryOn { return "Paused at \(model.scanned.formatted()) of \(model.total.formatted())" }
-        if model.total > 0 { return model.likely.isEmpty ? "No matches found" : "Found \(model.likely.count.formatted()) likely \(model.likely.count == 1 ? "match" : "matches")" }
+        if model.total > 0 { return model.likely.isEmpty ? (model.vaultIDs.isEmpty && model.hidingIDs.isEmpty ? "No matches found" : "No likely matches left") : "Found \(model.likely.count.formatted()) likely \(model.likely.count == 1 ? "match" : "matches")" }
         return "Ready to scan"
     }
 
@@ -295,7 +298,32 @@ struct FindView: View {
     }
 }
 
-/// One list of results, with its strongest photo held in the rope.
+/// Everything ticked in all four lists, dealt with in one go.
+private struct HideEverything: View {
+    @Environment(AppModel.self) private var model
+    @Environment(Library.self) private var library
+    @Environment(Cleaner.self) private var cleaner
+
+    var body: some View {
+        let lists = [model.likely, model.toCheck, model.others, model.noFace]
+        let ticked = model.ticked(in: lists), count = lists.count { !model.ticked(in: [$0]).isEmpty }
+        if !ticked.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Everything you've ticked").font(Theme.display(.title3))
+                    Text(count == 1 ? "Tick more in any list and they'll be added here." : "From \(count) lists, photos and videos together.").font(.subheadline).foregroundStyle(Theme.quiet)
+                }
+                ActionBar(ticked: ticked, asksFirst: true, showsCopying: false, copies: ticked.count - lists.joined().count { model.selected.contains($0.assetID) }, delete: {
+                    model.forget(deleted: await cleaner.delete($0))
+                    await library.load()
+                }) { model.hide($0, into: $1) }
+            }
+            .cardStyle()
+        }
+    }
+}
+
+/// One list of results, with a photo from it held in the rope.
 private struct ResultRow: View {
     let list: ReviewList
     let isLeft: Bool

@@ -16,6 +16,8 @@ struct VaultItem: Codable, Identifiable {
     var taken: Date?
     /// Nil for ones hidden before there were several vaults, which means the first.
     var vault: UUID?
+    /// Seconds, for videos only. Nil too for ones hidden before Lasso copied videos.
+    var duration: Double?
 }
 
 /// One of your vaults, such as one for each person.
@@ -59,22 +61,33 @@ final class AppModel {
     var selected: Set<String> = [] { didSet { saveSoon() } }
     /// Everything the app ticked by itself, whether or not you agreed.
     private var autoPicked: Set<String> = []
+    /// Ticked by you, one at a time, so Lasso can say which ones it ticked itself.
+    private var byHand: Set<String> = []
     /// Everything you've taught the app, newest last, so any of it can be undone.
-    private var lessons: [Lesson] = [] { didSet { saveSoon() } }
+    private var lessons: [Lesson] = [] {
+        didSet { taught = Lesson.taught(lessons); ruledOut = Lesson.ruledOut(lessons); saveSoon() }
+    }
+    private var taught: Set<String> = []
+    private var ruledOut: Set<String> = []
     /// The quick check, once there's something worth asking.
     var checkFaces: [CheckFace] = []
     private var checkDone = false
     /// What came of the last thing you taught it.
     var learned: Learned?
     struct Learned { let title: String, detail: String, undo: String }
-    /// Photos the other clues point to, when their face alone doesn't.
-    private var clueMatches: [String: Clues.Match] = [:]
-    /// Photos settled by what else was taken that day. See `DayMatcher`.
-    private var dayMatches: [String: DayMatcher.Match] = [:]
+    /// What the last sort made of every photo. See `Matching`.
+    private var likelyIDs: Set<String> = []
+    private var unsureIDs: Set<String> = []
+    private var clueTimes: [String: Double] = [:]
+    /// Every copy of a picture, listed under each of them.
+    private var copiesOf: [String: [String]] = [:]
+    private var person = FaceMatcher.Person(average: [], examples: [])
     /// Looked at and left unticked, which helps the app learn what isn't them.
     private var passed: Set<String> = []
     /// Unticked in an earlier scan, so not ticked again in the next one.
     private var leftOut: Set<String> = []
+    /// Unhidden in bulk. They come back unticked, but Lasso learns nothing from that until you decide.
+    private var setAside: Set<String> = []
     /// The score means nothing until you've looked through the photos.
     var reviewed = false { didSet { saveSoon() } }
     /// Score at the moment photos were moved to the vault and left the lists.
@@ -85,16 +98,26 @@ final class AppModel {
         didSet {
             // Once something leaves the vault, Lasso's copy of it goes too.
             VaultCopies.remove(Set(oldValue.map(\.assetID)).subtracting(vault.map(\.assetID)))
+            vaultIDs = Set(vault.map(\.assetID))
             saveVault()
         }
     }
     struct Copying {
         var done = 0
-        let total: Int
+        var total: Int
     }
     /// Set while photos are being copied for the vault.
     private(set) var copying: Copying?
+    /// On their way to the vault, in order. They leave the lists straight away.
+    private(set) var hiding: [Hiding] = [] { didSet { hidingIDs = Set(hiding.map(\.id)); saveHiding() } }
+    private(set) var hidingIDs: Set<String> = []
+    struct Hiding: Codable { let id: String, vault: Vault.ID }
+    /// Goes up each time some photos have been hidden, so other lists know to refresh.
+    private(set) var timesHidden = 0
+    private(set) var vaultIDs: Set<String> = []
     var errorMessage: String?
+    /// A photo is open full screen, which shows any problems itself.
+    var isViewing = false
 
     init() {
         loadVault()
@@ -102,6 +125,7 @@ final class AppModel {
         Task {
             await openSaved()
             saveSoon() // opening can re-sort the lists
+            hideNext() // anything still on its way when the app closed
         }
     }
 
@@ -130,10 +154,11 @@ final class AppModel {
 
     private func referencesChanged() {
         findOddReferences()
-        lessons = []; passed = []; leftOut = []; remembered = []
+        lessons = []; passed = []; leftOut = []; setAside = []; remembered = []
         // Old scores were measured against the old references.
         scored = []; total = 0; scanned = 0; skippedInCloud = 0; failed = 0
         resetSelection()
+        person = startingPerson
         dropSaved()
     }
 
@@ -156,6 +181,7 @@ final class AppModel {
     private var remembered: [Scored] = []
     private var finished = true { didSet { saveSoon() } }
     private var isInBackground = false
+    private var cameBack = Date.distantPast
     /// Paused because you left, so it starts again by itself when you're back.
     private var resumesOnReturn = false
 
@@ -216,6 +242,7 @@ final class AppModel {
         carryOver(except: Set(assets.map(\.localIdentifier)))
         scanned = 0; total = assets.count; skippedInCloud = 0; failed = 0; scored = []; done = []; moved = []
         resetSelection()
+        person = startingPerson
         finished = false
         let plan = SavedScan.Plan(references: references.compactMap { ref in
             ref.face.jpegData(compressionQuality: 0.8).map { .init(id: ref.id, face: $0, print: ref.print, assetID: ref.assetID) }
@@ -253,7 +280,7 @@ final class AppModel {
     private func scan(_ assets: [PHAsset]) async {
         let cloud = useICloud
         let start = Date()
-        var postponed = 0, inARow = 0
+        var postponed = 0, inARow = 0, sortAt = max(200, done.count + 100)
 
         await withTaskGroup(of: ScanResult.self) { group in
             var queue = assets.makeIterator()
@@ -275,7 +302,7 @@ final class AppModel {
 
                 scanned = done.count + skippedInCloud + failed
                 BackgroundScan.shared.report(scanned, partly: PartDone.shared.total, of: total)
-                if scanned >= 200, scanned.isMultiple(of: 50) { prepareCheck(atLeast: CheckPicker.count) }
+                if scanned >= sortAt, scanned < total { sortAt = scanned + max(200, scanned / 2); sort(checkAtLeast: CheckPicker.count) }
                 if !Task.isCancelled, let a = queue.next() { group.addTask { await Self.findFaces(a, cloud) } }
             }
         }
@@ -283,8 +310,7 @@ final class AppModel {
         if !Task.isCancelled {
             if postponed > 0 { resumesOnReturn = true } else { finished = true }
         }
-        prepareCheck(atLeast: CheckPicker.minimum)
-        _ = recheck {}
+        await sort(checkAtLeast: CheckPicker.minimum).value
     }
 
     // MARK: - Leaving and coming back
@@ -303,6 +329,7 @@ final class AppModel {
 
     func returned() {
         isInBackground = false
+        cameBack = .now
         // iOS can take the background time away partway through. It can only be asked for again
         // while the app is on screen, so without this the scan would pause the next time you leave.
         if isScanning, !resumesOnReturn { BackgroundScan.shared.request() }
@@ -340,11 +367,13 @@ final class AppModel {
     var isOpening = true
     private var saveTask: Task<Void, Never>?
     private var saveFailed = false
+    /// One at a time, so an older save never lands on top of a newer one.
+    private static let saving = DispatchQueue(label: "saving")
 
     private var review: SavedScan.Review {
         .init(covers: done.count, selected: selected, autoPicked: autoPicked, lessons: lessons, moved: moved,
               checkDone: checkDone, reviewed: reviewed, finalScore: finalScore, finished: finished,
-              skippedInCloud: skippedInCloud, failed: failed, sortedByDay: true, passed: passed, leftOut: leftOut)
+              skippedInCloud: skippedInCloud, failed: failed, sortedByDay: true, passed: passed, leftOut: leftOut, byHand: byHand, setAside: setAside)
     }
 
     private func keep(_ photo: Scored) {
@@ -356,15 +385,21 @@ final class AppModel {
         guard !isOpening, saved != nil, saveTask == nil else { return }
         saveTask = Task {
             try? await Task.sleep(for: .seconds(2))
-            if !Task.isCancelled { saveNow() }
+            guard !Task.isCancelled else { return }
+            saveTask = nil
+            guard !isOpening, let saved else { return }
+            let review = review
+            // Writing it takes a moment with thousands of photos, so it doesn't hold up the screen.
+            Self.saving.async { do { try saved.save(review) } catch { Task { @MainActor in self.couldNotSave(error) } } }
         }
     }
 
     private func saveNow() {
         saveTask?.cancel()
         saveTask = nil
-        guard !isOpening else { return }
-        do { try saved?.save(review) } catch { couldNotSave(error) }
+        guard !isOpening, let saved else { return }
+        let review = review
+        do { try Self.saving.sync { try saved.save(review) } } catch { couldNotSave(error) }
     }
 
     private func couldNotSave(_ error: Error) {
@@ -387,31 +422,22 @@ final class AppModel {
         lessons = review.lessons; selected = review.selected; autoPicked = review.autoPicked; moved = review.moved
         checkDone = review.checkDone; reviewed = review.reviewed; finalScore = review.finalScore; finished = review.finished
         skippedInCloud = review.skippedInCloud; failed = review.failed
-        passed = review.passed ?? []; leftOut = review.leftOut ?? []; remembered = plan.remembered ?? []
+        passed = review.passed ?? []; leftOut = review.leftOut ?? []; byHand = review.byHand ?? []; setAside = review.setAside ?? []; remembered = plan.remembered ?? []
 
         // "I've checked every list" was about lists that left obvious photos in Not sure, so ask again.
         // Anything you ticked, unticked or said wasn't them still stands.
         if review.sortedByDay != true, !passed.isEmpty { passed = []; reviewed = false; finalScore = nil }
 
-        let known = person
-        for (i, photo) in last.photos.enumerated() {
-            done.insert(photo.assetID)
-            if moved.contains(photo.assetID) {
-                var photo = photo
-                score(&photo, against: known)
-                vaulted.append(photo)
-                continue
-            }
-            if i >= review.covers { add(photo); continue } // arrived after the last save
-            var photo = photo
-            score(&photo, against: known)
-            scored.append(photo)
+        for photo in last.photos {
+            // One result each, even if the same photo was somehow scanned twice.
+            guard done.insert(photo.assetID).inserted else { continue }
+            if moved.contains(photo.assetID) { vaulted.append(photo) } else { scored.append(photo) }
         }
         scanned = done.count + skippedInCloud + failed
         total = finished ? scanned : max(plan.queue.count, scanned)
         saved = last.scan
-        prepareCheck(atLeast: finished ? CheckPicker.minimum : CheckPicker.count)
-        _ = recheck {}
+        await sort(checkAtLeast: finished ? CheckPicker.minimum : CheckPicker.count).value
+        putBack()
     }
 
     /// Removes the saved faces, matches and lessons. Photos and the vault aren't touched.
@@ -427,7 +453,7 @@ final class AppModel {
         saveTask = nil
         saved = nil
         done = []; moved = []; finished = true; resumesOnReturn = false
-        do { try SavedScan.delete() } catch { errorMessage = "The saved scan couldn't be deleted: \(error.localizedDescription)" }
+        do { try Self.saving.sync { try SavedScan.delete() } } catch { errorMessage = "The saved scan couldn't be deleted: \(error.localizedDescription)" }
     }
 
     /// Photos taken closest to the ones you picked, because that's when this person
@@ -458,20 +484,13 @@ final class AppModel {
         return DateInterval(start: first, end: calendar.date(byAdding: .day, value: 1, to: last) ?? last)
     }
 
-    /// Scores against what we know right now, so lessons learned mid-scan count.
+    /// Scores against what we know right now. Everything is sorted properly every so often, and at the end.
     private func add(_ found: Scored) {
         var photo = found
-        score(&photo, against: person)
+        Matching.score(&photo, against: person)
+        // Hidden from another tab while it was waiting its turn.
+        if vaultIDs.contains(photo.assetID) { moved.insert(photo.assetID); vaulted.append(photo); return }
         scored.append(photo)
-        guard isLikely(photo) else { return }
-        if !leftOut.contains(photo.assetID) { selected.insert(photo.assetID) }
-        if !taught.contains(photo.assetID) { autoPicked.insert(photo.assetID) }
-    }
-
-    private func score(_ photo: inout Scored, against person: FaceMatcher.Person) {
-        let distances = photo.faces.map { person.distance(to: $0.print) }
-        photo.best = distances.indices.min { distances[$0] < distances[$1] }
-        photo.distance = photo.best.map { distances[$0] } ?? .infinity
     }
 
     private enum ScanResult { case faces(Scored), inCloud, failed }
@@ -517,33 +536,35 @@ final class AppModel {
 
     // MARK: - Review
 
-    // The lists don't overlap, so each photo only needs checking once.
-    var likely: [Scored] { sorted { isLikely($0) } }
-    /// Unsure faces, and photos the other clues point to. Strongest first.
-    var toCheck: [Scored] {
-        scored.filter(isUnsure).map { ($0, strength($0)) }.sorted { $0.1 > $1.1 }.map(\.0)
-    }
-    var others: [Scored] { sorted { !isLikely($0) && !isUnsure($0) && !$0.faces.isEmpty } }
-    /// Photos with someone in them come first, since the rest are mostly scenery.
-    var noFace: [Scored] {
-        let all = sorted { !isLikely($0) && !isUnsure($0) && $0.faces.isEmpty }
-        return all.filter { $0.bodies?.isEmpty == false } + all.filter { $0.bodies?.isEmpty != false }
+    // Each photo is in one list only, newest first. Copies of the same picture are shown once.
+    private(set) var likely: [Scored] = []
+    private(set) var toCheck: [Scored] = []
+    private(set) var others: [Scored] = []
+    private(set) var noFace: [Scored] = []
+
+    /// Works the lists out once, instead of each time a screen redraws.
+    private func arrange() {
+        var lists: [[Scored]] = [[], [], [], []], seen: Set<String> = []
+        for photo in scored.sorted(by: { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }) {
+            let id = photo.assetID
+            guard !hidingIDs.contains(id), seen.insert(id).inserted else { continue }
+            if let copies = copiesOf[id] { seen.formUnion(copies) }
+            lists[likelyIDs.contains(id) ? 0 : unsureIDs.contains(id) ? 1 : photo.faces.isEmpty ? 3 : 2].append(photo)
+        }
+        (likely, toCheck, others, noFace) = (lists[0], lists[1], lists[2], lists[3])
     }
 
-    private func isUnsure(_ photo: Scored) -> Bool {
-        !isLikely(photo) && (photo.distance <= FaceMatcher.checkCutoff || clueMatches[photo.assetID] != nil)
-    }
+    /// This photo and any copies of it that are still in the lists.
+    func copies(of id: String) -> [String] { copiesOf[id]?.filter { !vaultIDs.contains($0) && !hidingIDs.contains($0) } ?? [id] }
 
-    private func strength(_ photo: Scored) -> Float {
-        // An unsure face runs from 0.8 down to 0.5, to sit alongside the clues.
-        let face = photo.distance <= FaceMatcher.checkCutoff
-            ? 0.5 + 0.3 * (FaceMatcher.checkCutoff - photo.distance) / (FaceMatcher.checkCutoff - FaceMatcher.likelyCutoff) : 0
-        return max(face, clueMatches[photo.assetID]?.chance ?? 0)
+    /// Everything ticked in these lists, copies included.
+    func ticked(in lists: [[Scored]]) -> [String] {
+        lists.joined().flatMap { selected.contains($0.assetID) ? copies(of: $0.assetID) : [] }
     }
 
     /// The frame to show for a video: whichever one looked like them.
     func still(for item: Scored) -> Data? {
-        if item.distance > FaceMatcher.checkCutoff, let time = clueMatches[item.assetID]?.time { return item.still(at: time) }
+        if item.distance > FaceMatcher.checkCutoff, let time = clueTimes[item.assetID] { return item.still(at: time) }
         return item.best.flatMap { item.faces[$0].still }
     }
 
@@ -552,24 +573,11 @@ final class AppModel {
 
     /// Photos they're in for certain: you said so, or we recognised their face.
     private var known: [Scored] {
-        let unticked = newlyUnticked, taught = taught, ruledOut = ruledOut
+        let unticked = newlyUnticked
         return (scored + vaulted + remembered).filter {
-            taught.contains($0.assetID) || ($0.distance <= FaceMatcher.likelyCutoff
+            taught.contains($0.assetID) || ($0.isFaceMatch
                 && !ruledOut.contains($0.assetID) && !unticked.contains($0.assetID) && !leftOut.contains($0.assetID))
         }
-    }
-
-    private func findByClues() {
-        let known = Set(known.map(\.assetID))
-        clueMatches = [:]; dayMatches = [:]
-        guard !known.isEmpty else { return }
-        let ruledOut = ruledOut, photos = scored + vaulted + remembered, unticked = newlyUnticked.union(leftOut)
-        dayMatches = DayMatcher.find(in: photos, person: person, known: known, blocked: ruledOut.union(passed.subtracting(selected).subtracting(autoPicked)), unticked: unticked)
-        let certain = known.union(dayMatches.keys.filter { !unticked.contains($0) })
-        let clues = Clues(photos: photos, known: certain, ruledOut: ruledOut,
-                          passed: passed.subtracting(selected))
-        let candidates = Set(scored.map(\.assetID)).subtracting(ruledOut)
-        for match in clues.matches(for: candidates) { clueMatches[match.id] = match }
     }
 
     /// You've been through every list, so anything still unticked isn't them.
@@ -580,95 +588,174 @@ final class AppModel {
 
     private func notePassed() { passed.formUnion(scored.map(\.assetID)); passed.subtract(selected) }
 
-    private func isLikely(_ photo: Scored) -> Bool {
-        if taught.contains(photo.assetID) { return true }
-        guard !ruledOut.contains(photo.assetID) else { return false }
-        return photo.distance <= FaceMatcher.likelyCutoff || dayMatches[photo.assetID] != nil || clueMatches[photo.assetID]?.isSameShot == true
+    private var chosen: [FacePrint] { references.filter { !oddReferences.contains($0.id) }.map(\.print) }
+    private var startingPerson: FaceMatcher.Person { .init(average: FaceMatcher.average(chosen), examples: chosen) }
+
+    /// True while Lasso is working out which list everything goes in.
+    private(set) var isSorting = false
+    private var sorting: Task<Void, Never>?
+
+    /// Sorts every photo again after what we know has changed, away from the screen. `then` gets
+    /// how many are newly likely. Anything you've ticked or unticked yourself is left alone.
+    @discardableResult
+    private func sort(checkAtLeast: Int? = nil, then: ((Int) -> Void)? = nil) -> Task<Void, Never> {
+        let before = sorting
+        isSorting = true
+        let task = Task {
+            await before?.value
+            let input = Matching.Input(shown: scored, hidden: vaulted + remembered, chosen: chosen, lessons: lessons,
+                                       selected: selected, autoPicked: autoPicked, leftOut: leftOut, passed: passed, unticked: newlyUnticked,
+                                       wantsCheck: checkFaces.isEmpty && !checkDone ? checkAtLeast : nil)
+            let scan = saved?.plan.id
+            let out = await Task.detached(priority: .userInitiated) { Matching.run(input) }.value
+            // A different scan may have started, or been deleted, meanwhile.
+            if scan == saved?.plan.id, input.chosen == chosen { let gained = apply(out); then?(gained) }
+        }
+        sorting = task
+        Task { await task.value; if sorting == task { sorting = nil; isSorting = false } }
+        return task
     }
 
-    private func sorted(_ include: (Scored) -> Bool) -> [Scored] {
-        scored.filter(include).sorted { $0.distance < $1.distance }
+    private func apply(_ out: Matching.Output) -> Int {
+        person = out.person
+        for i in scored.indices { if let place = out.places[scored[i].assetID] { scored[i].distance = place.distance; scored[i].best = place.best } }
+        for i in vaulted.indices { if let place = out.places[vaulted[i].assetID] { vaulted[i].distance = place.distance; vaulted[i].best = place.best } }
+        likelyIDs = out.likely; unsureIDs = out.unsure; clueTimes = out.times
+        copiesOf = out.copies.reduce(into: [:]) { all, ids in for id in ids { all[id] = ids } }
+        if checkFaces.isEmpty, !checkDone { checkFaces = out.check }
+
+        let here = Set(scored.map(\.assetID)), now = out.likely.intersection(here)
+        let gained = now.subtracting(autoPicked).subtracting(taught)
+        // Lasso only takes back its own ticks, never yours.
+        let lost = autoPicked.intersection(here).subtracting(now).subtracting(ruledOut).subtracting(byHand)
+        autoPicked = autoPicked.union(gained).subtracting(lost)
+        selected = selected.union(gained.subtracting(leftOut)).subtracting(lost)
+        for ids in out.copies { agree(on: Set(ids).intersection(here)) }
+        if !gained.isEmpty { reviewed = false }
+        arrange()
+        return gained.count
     }
 
-    private var person: FaceMatcher.Person {
-        let chosen = references.filter { !oddReferences.contains($0.id) }.map(\.print)
-        return .init(average: FaceMatcher.average(chosen), examples: chosen + lessons.flatMap(\.them),
-                     notThem: lessons.flatMap(\.notThem))
+    /// Copies of a picture show as one, so they're all ticked or none are.
+    /// What you ticked yourself counts most, then what you unticked, then Lasso's guess.
+    private func agree(on copies: Set<String>) {
+        let ticked = copies.intersection(selected)
+        guard !ticked.isEmpty, ticked.count < copies.count else { return }
+        let refused = copies.intersection(newlyUnticked.union(leftOut)).subtracting(ticked)
+        if refused.isEmpty || !ticked.isDisjoint(with: byHand.union(taught)) {
+            selected.formUnion(copies)
+            leftOut.subtract(copies); setAside.subtract(copies)
+        } else {
+            selected.subtract(copies)
+            leftOut.formUnion(copies)
+            if refused.isSubset(of: setAside) { setAside.formUnion(copies) }
+        }
     }
 
     /// Photos are ticked as the scan finds them. See `add`.
     private func resetSelection() {
         autoPicked = []
         selected = []
+        byHand = []
         checkFaces = []
-        clueMatches = [:]; dayMatches = [:]
+        likelyIDs = []; unsureIDs = []; clueTimes = [:]; copiesOf = [:]
+        arrange()
         checkDone = false
         reviewed = false
         finalScore = nil
         learned = nil
     }
 
-    func toggle(_ id: String) {
-        if selected.contains(id) { selected.remove(id) } else { selected.insert(id) }
+    func toggle(_ id: String) { tick([id], !selected.contains(id)) }
+
+    /// Ticks or unticks photos you chose yourself, along with any copies of them.
+    func tick(_ ids: [String], _ on: Bool, byHand picked: Bool = true) {
+        let ids = Set(ids.flatMap(copies))
+        setAside.subtract(ids)
+        if on { if picked { byHand.formUnion(ids) }; selected.formUnion(ids) } else { byHand.subtract(ids); selected.subtract(ids) }
+    }
+
+    /// How many of these Lasso ticked by itself.
+    func tickedByLasso(_ ids: [String]) -> Int { ids.count { autoPicked.contains($0) && !byHand.contains($0) } }
+
+    // MARK: - How sure Lasso is
+
+    enum Sureness: CaseIterable {
+        case doubtful, unchecked, clear
+
+        var title: String {
+            switch self {
+            case .doubtful: "No clear face match"
+            case .unchecked: "Not in your scan"
+            case .clear: "Clear matches"
+            }
+        }
+        var detail: String {
+            switch self {
+            case .doubtful: "Picked by their outfit, that day's other photos, or by you."
+            case .unchecked: "Lasso can't tell who's in these."
+            case .clear: "Their face matches."
+            }
+        }
+    }
+
+    struct SureGroup: Identifiable {
+        let sureness: Sureness
+        let ids: [String]
+        var id: Sureness { sureness }
+    }
+
+    /// Groups photos by how likely they are to be a mistake, worst first.
+    func bySureness(_ ids: [String]) -> [SureGroup] {
+        let photos = Dictionary((scored + vaulted + remembered).map { ($0.assetID, $0) }, uniquingKeysWith: { a, _ in a })
+        let wrong = ruledOut.union(leftOut)
+        let groups = Dictionary(grouping: ids) { id -> Sureness in
+            if taught.contains(id) { return .clear }
+            guard let photo = photos[id] else { return .unchecked }
+            return photo.isFaceMatch && !wrong.contains(id) ? .clear : .doubtful
+        }
+        return Sureness.allCases.compactMap { kind in groups[kind].map { SureGroup(sureness: kind, ids: $0) } }
     }
 
     // MARK: - Learning from you
 
-    private var taught: Set<String> { lessons.reduce(into: []) { $0.formUnion($1.confirmed) } }
     var hasBeenTaught: Bool { !lessons.isEmpty }
-    private var ruledOut: Set<String> { lessons.reduce(into: []) { $0.formUnion($1.ruledOut) } }
 
     /// Photos you ticked that the app missed and hasn't learned from yet.
     var newlyTicked: Set<String> { selected.subtracting(autoPicked).subtracting(taught) }
     /// Photos you unticked. That could mean "not them" or "I want to keep this",
     /// so nothing is learned until you say which.
-    var newlyUnticked: Set<String> { autoPicked.subtracting(selected).subtracting(ruledOut) }
+    var newlyUnticked: Set<String> { autoPicked.subtracting(selected).subtracting(ruledOut).subtracting(setAside) }
 
     var canUndo: Bool { !lessons.isEmpty && learned != nil }
-
-    /// Re-checks every photo after what we know has changed. Returns how many are newly
-    /// likely. Anything you've ticked or unticked yourself is left alone.
-    private func recheck(after change: () -> Void) -> Int {
-        let before = Set(scored.filter(isLikely).map(\.assetID))
-        change()
-        let updated = person
-        for i in scored.indices { score(&scored[i], against: updated) }
-        for i in vaulted.indices { score(&vaulted[i], against: updated) }
-        findByClues()
-        let now = Set(scored.filter(isLikely).map(\.assetID))
-
-        let gained = now.subtracting(before).subtracting(autoPicked).subtracting(taught)
-        let lost = autoPicked.subtracting(now).subtracting(ruledOut)
-        autoPicked = autoPicked.union(gained).subtracting(lost)
-        selected = selected.union(gained.subtracting(leftOut)).subtracting(lost)
-        if !gained.isEmpty { reviewed = false }
-        return gained.count
-    }
 
     /// Learns from everything in the photos you ticked, then looks for more.
     func learnFromTicked() {
         let teach = newlyTicked
         guard !teach.isEmpty else { return }
         let unsure = Set(toCheck.map(\.assetID))
-        let found = recheck { lessons.append(lesson(from: teach)) }
-        learned = Learned(title: found == 0 ? "Thanks, Lasso will remember that" : "Found \(found.formatted()) more",
-                          detail: [found == 0 ? "No new matches this time." : "Added to Likely them.", unsureNews(since: unsure)].compactMap { $0 }.joined(separator: " "),
-                          undo: "Undo this")
+        lessons.append(lesson(from: teach))
+        sort { [self] found in
+            learned = Learned(title: found == 0 ? "Thanks, Lasso will remember that" : "Found \(found.formatted()) more",
+                              detail: [found == 0 ? "No new matches this time." : "Added to Likely them.", unsureNews(since: unsure)].compactMap { $0 }.joined(separator: " "),
+                              undo: "Undo this")
+        }
     }
 
     /// The faces are learned here. Clothes, hair, place and the rest come from the
     /// photos themselves, once they're confirmed. See `Clues`.
     private func lesson(from ids: Set<String>) -> Lesson {
-        let known = person
         var lesson = Lesson(confirmed: ids)
         for photo in scored where ids.contains(photo.assetID) {
-            let distances = photo.faces.map { known.distance(to: $0.print) }
+            let distances = photo.faces.map { person.distance(to: $0.print) }
             // The face might be a friend's, with them facing away next to it.
             let someoneHidden = photo.bodies?.contains { $0.face == nil } == true
             if someoneHidden, photo.distance > FaceMatcher.checkCutoff { continue }
             // With several faces we only learn one if it's clearly the closest.
             guard let best = distances.indices.min(by: { distances[$0] < distances[$1] }),
                   photo.otherPeople(than: best).allSatisfy({ distances[$0] - distances[best] > 0.15 }) else { continue }
+            // It might be your own face, with theirs turned away. See also `Matching.person`.
+            guard !person.isSomeoneElse(photo.faces[best].print) else { continue }
             lesson.them.append(photo.faces[best].print)
         }
         return lesson
@@ -682,26 +769,42 @@ final class AppModel {
     }
 
     /// You've said the photos you unticked are someone else, so every face in them is.
-    func learnFromUnticked() {
-        let wrong = newlyUnticked
+    func learnFromUnticked() { learnNotThem(newlyUnticked) }
+
+    /// Puts photos back in the camera roll because they aren't them. Returns the ones that went back.
+    func unhideNotThem(_ items: [VaultItem]) async -> Set<String> {
+        let back = await restore(items)
+        learnNotThem(back.intersection(scored.map(\.assetID)))
+        return back
+    }
+
+    /// Puts photos Lasso isn't sure about back in the camera roll. They go back to Find unticked,
+    /// and nothing is learned from them. Returns the ones that went back.
+    func unhideUnsure(_ items: [VaultItem]) async -> Set<String> {
+        // Marked first, because they go back to Find as soon as they're visible.
+        let ids = Set(items.map(\.assetID)).intersection(vaulted.map(\.assetID))
+        let newLeftOut = ids.subtracting(leftOut), newAside = ids.subtracting(setAside)
+        leftOut.formUnion(ids); setAside.formUnion(ids)
+        let back = await restore(items)
+        leftOut.subtract(newLeftOut.subtracting(back)); setAside.subtract(newAside.subtracting(back))
+        saveNow()
+        return back
+    }
+
+    private func learnNotThem(_ wrong: Set<String>) {
         guard !wrong.isEmpty else { return }
+        selected.subtract(wrong)
         let faces = scored.filter { wrong.contains($0.assetID) }.flatMap(\.faces).map(\.print)
-        let before = likely.count
-        _ = recheck { lessons.append(Lesson(notThem: faces, ruledOut: wrong)) }
-        let removed = max(0, before - likely.count - wrong.count)
-        learned = Learned(title: "Got it, not them",
-                          detail: removed == 0 ? "" : "Lasso also took out \(removed.formatted()) more that looked the same.", undo: "Undo this")
+        let before = likelyIDs.subtracting(wrong)
+        lessons.append(Lesson(notThem: faces, ruledOut: wrong))
+        sort { [self] _ in
+            let removed = before.subtracting(likelyIDs).count
+            learned = Learned(title: "Got it, not them",
+                              detail: removed == 0 ? "" : "Lasso also took out \(removed.formatted()) more that looked the same.", undo: "Undo this")
+        }
     }
 
     // MARK: - Quick check
-
-    private func prepareCheck(atLeast minimum: Int) {
-        guard checkFaces.isEmpty, !checkDone else { return }
-        let settled = taught.union(ruledOut)
-        let faces = CheckPicker.pick(from: scored, person: person, isLikely: isLikely,
-                                     isSettled: { settled.contains($0.assetID) })
-        if faces.count >= minimum { checkFaces = faces }
-    }
 
     /// Answers are true for "yes, that's them". Skipped faces are left out.
     func finishCheck(_ answers: [CheckFace.ID: Bool], for faces: [CheckFace]) {
@@ -721,19 +824,22 @@ final class AppModel {
         }
         lesson.ticked = lesson.confirmed.subtracting(selected)
         let unsure = Set(toCheck.map(\.assetID))
-        let found = recheck { lessons.append(lesson) }
+        lessons.append(lesson)
         selected.formUnion(lesson.ticked)
         reviewed = false
-        learned = Learned(title: found == 0 ? "Thanks, that helps" : "Your answers found \(found.formatted()) more",
-                          detail: [unsureNews(since: unsure), isScanning ? "Lasso will use your answers for the rest of the scan." : nil].compactMap { $0 }.joined(separator: " "),
-                          undo: "Undo my answers")
+        sort { [self] found in
+            learned = Learned(title: found == 0 ? "Thanks, that helps" : "Your answers found \(found.formatted()) more",
+                              detail: [unsureNews(since: unsure), isScanning ? "Lasso will use your answers for the rest of the scan." : nil].compactMap { $0 }.joined(separator: " "),
+                              undo: "Undo my answers")
+        }
     }
 
     /// Takes back the last thing you taught the app, and everything it led to.
     func undoLesson() {
         guard let last = lessons.last else { return }
-        _ = recheck { lessons.removeLast() }
+        lessons.removeLast()
         selected.subtract(last.ticked)
+        sort()
         reviewed = false
         learned = nil
     }
@@ -749,7 +855,7 @@ final class AppModel {
     var score: Score {
         finalScore ?? Score(found: autoPicked.intersection(selected).count,
                             missed: selected.subtracting(autoPicked).count,
-                            wrong: autoPicked.subtracting(selected).count)
+                            wrong: autoPicked.subtracting(selected).subtracting(setAside).count)
     }
 
     /// Drops photos deleted elsewhere in the app from the results.
@@ -763,43 +869,86 @@ final class AppModel {
     private func takeOut(_ ids: Set<String>) {
         let going = scored.filter { ids.contains($0.assetID) }
         if reviewed, finalScore == nil, !going.isEmpty { finalScore = score }
+        leftOut.formUnion(newlyUnticked.intersection(ids)) // still unticked if it ever comes back
+        let ticked = selected.intersection(ids)
+        leftOut.subtract(ticked); setAside.subtract(ticked)
         moved.formUnion(ids)
         vaulted += going
         scored.removeAll { ids.contains($0.assetID) }
         selected.subtract(ids); autoPicked.subtract(ids)
+        arrange()
         saveNow()
+    }
+
+    /// Photos you've unhidden, or got back from Recently Deleted, go back in the lists. No new scan needed.
+    private func putBack() {
+        let hidden = Set(vault.map(\.assetID)), gone = vaulted.map(\.assetID).filter { !hidden.contains($0) }
+        guard !gone.isEmpty else { return }
+        let back = Set(fetchAssets(gone).filter { !$0.isHidden }.map(\.localIdentifier))
+        guard !back.isEmpty else { return }
+        let wasReviewed = reviewed, here = Set(scored.map(\.assetID))
+        let returning = vaulted.filter { back.contains($0.assetID) && !here.contains($0.assetID) }
+        vaulted.removeAll { back.contains($0.assetID) }
+        moved.subtract(back)
+        scored += returning
+        selected.formUnion(taught.intersection(back).subtracting(leftOut))
+        if vaulted.isEmpty { finalScore = nil }
+        arrange()
+        sort { [self] _ in reviewed = wasReviewed; saveNow() }
     }
 
     // MARK: - Vault
 
-    /// Hides the photos. They stay hidden until you unhide or delete them.
-    /// iOS will ask you to confirm.
-    /// Returns the ones that were hidden.
-    @discardableResult
-    func moveToVault(_ ids: [String], into place: Vault.ID = Vault.main.id) async -> Set<String> {
-        let found = fetchAssets(ids)
-        guard !found.isEmpty else {
-            if !ids.isEmpty { errorMessage = "Those photos are already hidden, or aren't in your library any more." }
-            return []
+    /// Adds photos to the ones on their way to the vault. They leave the lists straight away, and
+    /// you can carry on adding more. They stay hidden until you unhide or delete them.
+    func hide(_ ids: [String], into place: Vault.ID = Vault.main.id) {
+        var seen = hidingIDs.union(vaultIDs)
+        let new = ids.filter { seen.insert($0).inserted }
+        guard !new.isEmpty else { return }
+        hiding += new.map { Hiding(id: $0, vault: place) }
+        if hider != nil, copying != nil { copying?.total += new.count; countedEarly += new.count }
+        arrange()
+        hideNext()
+    }
+
+    private var hider: Task<Void, Never>?
+
+    /// Copies everything waiting, then hides it all at once, so iOS only has to ask you one time.
+    private func hideNext() {
+        guard hider == nil, !hiding.isEmpty else { return }
+        hider = Task {
+            copyProblem = nil
+            let had = vaultIDs
+            let copied = await copy { [self] tried in hiding.map(\.id).filter { !tried.contains($0) } }
+            // iOS can only ask you while Lasso is on screen.
+            while isInBackground { try? await Task.sleep(for: .seconds(1)) }
+            let wanted = hiding, ids = wanted.map(\.id).filter(copied.contains)
+            let missed = wanted.count - ids.count
+            if missed > 0 {
+                errorMessage = "\(missed.of("item")) couldn't be copied for the vault, so Lasso left \(missed == 1 ? "it" : "them") in your camera roll. \(copyProblem ?? "Try again in a moment.")"
+            }
+            let done = ids.isEmpty ? [] : await finishHiding(ids, places: Dictionary(wanted.map { ($0.id, $0.vault) }, uniquingKeysWith: { a, _ in a }))
+            VaultCopies.remove(copied.subtracting(done).subtracting(had))
+            // Any added while iOS was asking are still waiting.
+            let settled = Set(wanted.map(\.id))
+            hiding.removeAll { settled.contains($0.id) }
+            arrange()
+            if !done.isEmpty { timesHidden += 1 }
+            hider = nil
+            hideNext()
         }
-        guard copying == nil else { return [] }
-        // Copy first, because once they're hidden iOS may not let Lasso see them.
-        let had = Set(vault.map(\.assetID)), copied = await copy(found)
-        let assets = found.filter { copied.contains($0.localIdentifier) }, missed = ids.count - assets.count
-        if missed > 0 {
-            errorMessage = "\(missed.of("item")) couldn't be copied for the vault, so Lasso left \(missed == 1 ? "it" : "them") in your camera roll. \(copyProblem ?? "Try again in a moment.")"
-        }
+    }
+
+    private func finishHiding(_ ids: [String], places: [String: Vault.ID]) async -> Set<String> {
+        let assets = fetchAssets(ids)
         guard !assets.isEmpty else { return [] }
-        var isHidden = false
-        defer { if !isHidden { VaultCopies.remove(copied.subtracting(had)) } }
         do {
             try await PHPhotoLibrary.shared().performChanges {
                 for asset in assets { PHAssetChangeRequest(for: asset).isHidden = true }
             }
-            isHidden = true
             let hidden = Set(assets.map(\.localIdentifier))
             // A photo is only ever in the vault once, however many times you hide it.
-            vault = assets.map { VaultItem(assetID: $0.localIdentifier, added: .now, taken: $0.creationDate, vault: place) } + vault.filter { !hidden.contains($0.assetID) }
+            vault = assets.map { VaultItem(assetID: $0.localIdentifier, added: .now, taken: $0.creationDate, vault: places[$0.localIdentifier], duration: $0.mediaType == .video ? $0.duration : nil) } + vault.filter { !hidden.contains($0.assetID) }
             takeOut(hidden)
             syncVault()
             return hidden
@@ -808,6 +957,11 @@ final class AppModel {
             errorMessage = "Couldn't move them: \(error.localizedDescription)"
         }
         return []
+    }
+
+    private static let hidingKey = "hiding"
+    private func saveHiding() {
+        UserDefaults.standard.set(hiding.isEmpty ? nil : try? JSONEncoder().encode(hiding), forKey: Self.hidingKey)
     }
 
     /// iOS locks the Hidden album behind Face ID by default, and then no app can
@@ -825,41 +979,64 @@ final class AppModel {
     /// Why the last copies didn't work, in words you can act on.
     private(set) var copyProblem: String?
 
-    /// Returns the ones that now have a copy. Gives up if nothing is coming through.
-    private func copy(_ assets: [PHAsset]) async -> Set<String> {
-        copying = Copying(total: assets.count)
-        copyProblem = nil
+    private var copiers = 0
+    /// Added to the total as soon as you hide them, before their turn comes.
+    private var countedEarly = 0
+
+    /// Returns the ones that now have a copy. Asks `waiting` for more until there are none, so photos can
+    /// be added while it's going. Gives up if nothing is coming through.
+    private func copy(_ waiting: (_ tried: Set<String>) -> [String]) async -> Set<String> {
+        copiers += 1
         UIApplication.shared.isIdleTimerDisabled = true
-        defer { copying = nil; if !isScanning { UIApplication.shared.isIdleTimerDisabled = false } }
-        var copied: Set<String> = [], failedInARow = 0
-        await withTaskGroup(of: (String, VaultCopies.Outcome).self) { group in
-            var queue = assets.makeIterator()
-            for _ in 0..<4 { if let a = queue.next() { group.addTask { (a.localIdentifier, await VaultCopies.save(a)) } } }
-            while let (id, outcome) = await group.next() {
-                switch outcome {
-                case .saved: copied.insert(id); failedInARow = 0
-                case .tooSlow: failedInARow += 1; copyProblem = "iCloud is taking too long to send them. Try again on Wi-Fi."
-                case .failed(let why): failedInARow += 1; copyProblem = why
+        defer {
+            copiers -= 1
+            if copiers == 0 { copying = nil; countedEarly = 0; if !isScanning { UIApplication.shared.isIdleTimerDisabled = false } }
+        }
+        var copied: Set<String> = [], tried: Set<String> = [], failedInARow = 0
+        while failedInARow < 8 {
+            let ids = waiting(tried)
+            guard !ids.isEmpty else { break }
+            tried.formUnion(ids)
+            copying = Copying(done: copying?.done ?? 0, total: (copying?.total ?? 0) + ids.count - countedEarly)
+            countedEarly = 0
+            let assets = await Task.detached { Self.assets(ids) }.value
+            copying?.done += ids.count - assets.count // deleted, or out of reach
+            await withTaskGroup(of: (String, VaultCopies.Outcome).self) { group in
+                var queue = assets.makeIterator()
+                for _ in 0..<4 { if let a = queue.next() { group.addTask { (a.localIdentifier, await VaultCopies.save(a)) } } }
+                while let (id, outcome) = await group.next() {
+                    if outcome == .saved { copied.insert(id); failedInARow = 0 } else if isInBackground || Date.now.timeIntervalSince(cameBack) < 5 {
+                        tried.remove(id) // iOS stopped it because you left, so it gets another go
+                        while isInBackground { try? await Task.sleep(for: .seconds(1)) }
+                    } else {
+                        failedInARow += 1
+                        if case .failed(let why) = outcome { copyProblem = why } else { copyProblem = "iCloud is taking too long to send them. Try again on Wi-Fi." }
+                    }
+                    copying?.done += 1
+                    if failedInARow < 8, let a = queue.next() { group.addTask { (a.localIdentifier, await VaultCopies.save(a)) } }
                 }
-                copying?.done += 1
-                if failedInARow < 8, let a = queue.next() { group.addTask { (a.localIdentifier, await VaultCopies.save(a)) } }
             }
         }
         return copied
     }
 
+    private var isCopyingMissing = false
+
     /// For photos hidden before Lasso kept copies. Only works while the Hidden album is unlocked.
-    private func copyMissing() {
-        let missing = Set(reachable.filter { !VaultCopies.has($0) })
-        guard copying == nil, !missing.isEmpty else { return }
-        let assets = fetchAssets(Array(missing))
-        let taken = Dictionary(assets.map { ($0.localIdentifier, $0.creationDate) }, uniquingKeysWith: { a, _ in a })
-        copying = Copying(total: assets.count)
+    private func copyMissing(_ hidden: [PHAsset]) {
+        let assets = hidden.filter { !VaultCopies.isComplete($0) }, missing = Set(assets.map(\.localIdentifier))
+        guard !isCopyingMissing, !missing.isEmpty else { return }
+        let byID = Dictionary(assets.map { ($0.localIdentifier, $0) }, uniquingKeysWith: { a, _ in a })
+        isCopyingMissing = true
         Task {
-            let copied = await copy(assets)
+            copyProblem = nil
+            let copied = await copy { missing.subtracting($0).sorted() }
+            isCopyingMissing = false
             vault = vault.map { item in
                 var item = item
-                if item.taken == nil { item.taken = taken[item.assetID] ?? nil }
+                guard let asset = byID[item.assetID] else { return item }
+                if item.taken == nil { item.taken = asset.creationDate }
+                item.duration = asset.mediaType == .video ? asset.duration : nil
                 return item
             }
             // Any that left the vault meanwhile shouldn't keep a copy.
@@ -909,19 +1086,23 @@ final class AppModel {
         }
     }
 
-    func restore(_ items: [VaultItem]) async {
+    /// Returns the ones that were unhidden.
+    @discardableResult
+    func restore(_ items: [VaultItem]) async -> Set<String> {
         let assets = fetchAssets(items.map(\.assetID))
         if assets.count < items.count { showUnlockHelp = true }
-        guard !assets.isEmpty else { return }
+        guard !assets.isEmpty else { return [] }
         do {
             try await PHPhotoLibrary.shared().performChanges {
                 for asset in assets { PHAssetChangeRequest(for: asset).isHidden = false }
             }
             syncVault()
+            return Set(assets.map(\.localIdentifier))
         } catch where Self.isCancel(error) {
         } catch {
             errorMessage = "Couldn't unhide them: \(error.localizedDescription)"
         }
+        return []
     }
 
     /// Drops photos that are visible in the library again, including ones
@@ -931,7 +1112,8 @@ final class AppModel {
         reachable = Set(found.filter(\.isHidden).map(\.localIdentifier))
         let visible = Set(found.filter { !$0.isHidden }.map(\.localIdentifier))
         if !visible.isEmpty { vault.removeAll { visible.contains($0.assetID) } }
-        copyMissing()
+        putBack()
+        copyMissing(found.filter(\.isHidden))
     }
 
     /// Removes the list entry and Lasso's copy. The originals aren't touched.
@@ -971,7 +1153,9 @@ final class AppModel {
         return status == .authorized || status == .limited
     }
 
-    private func fetchAssets(_ ids: [String]) -> [PHAsset] {
+    private func fetchAssets(_ ids: [String]) -> [PHAsset] { Self.assets(ids) }
+
+    nonisolated private static func assets(_ ids: [String]) -> [PHAsset] {
         let options = PHFetchOptions()
         options.includeHiddenAssets = true
         var out: [PHAsset] = []
@@ -984,6 +1168,10 @@ final class AppModel {
         UserDefaults.standard.set(try? JSONEncoder().encode(vault), forKey: Self.vaultKey)
     }
     private func loadVault() {
+        if let data = UserDefaults.standard.data(forKey: Self.hidingKey), let waiting = try? JSONDecoder().decode([Hiding].self, from: data) {
+            hiding = waiting
+            hidingIDs = Set(waiting.map(\.id))
+        }
         if let data = UserDefaults.standard.data(forKey: "vaults"), let saved = try? JSONDecoder().decode([Vault].self, from: data),
            saved.contains(where: { $0.id == Vault.main.id }) { vaults = saved }
         guard let data = UserDefaults.standard.data(forKey: Self.vaultKey),
@@ -992,7 +1180,8 @@ final class AppModel {
         var seen: Set<String> = []
         let once = items.sorted { $0.added > $1.added }.filter { seen.insert($0.assetID).inserted }
         vault = once
-        VaultCopies.removeAll(except: seen)
+        vaultIDs = seen
+        VaultCopies.removeAll(except: seen.union(hidingIDs))
         if once.count < items.count { saveVault() } // changes made while starting up aren't saved by themselves
     }
 }

@@ -1,3 +1,4 @@
+import AVKit
 import LocalAuthentication
 import SwiftUI
 
@@ -9,8 +10,7 @@ struct VaultView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var isOpen = false
     @State private var choosing = false
-    @State private var ticked: Set<String> = []
-    @State private var viewing: Viewing?
+    @State private var picks = Picks()
     @State private var confirmClear = false
     /// The vault you're looking in. Nil while you're choosing one.
     @State private var inside: Vault.ID?
@@ -19,9 +19,13 @@ struct VaultView: View {
     @State private var name = ""
     @State private var confirmRemove = false
     @State private var problem: String?
-    private let columns = [GridItem(.adaptive(minimum: 104), spacing: 6)]
+    @State private var checking = false
+    /// Ticked as not them. Kept when the vault shuts, because turning off Apple's lock means leaving the app.
+    @State private var notThem = Picks()
+    @State private var clearing = false
+    @State private var keep = Picks()
+    @State private var showing = Showing.all
 
-    private struct Viewing: Identifiable { let id: String }
     private struct Moving: Identifiable { let id = UUID(), items: [VaultItem] }
     private enum Naming { case new, rename(Vault.ID) }
 
@@ -29,32 +33,38 @@ struct VaultView: View {
         @Bindable var model = model
         let seen = model.vault.filter { model.canShow($0.assetID) }, waiting = model.vault.count - seen.count
         let here = inside.map { model.items(in: $0).filter { model.canShow($0.assetID) } } ?? []
-        ScrollView {
-            VStack(spacing: 14) {
-                header
+        NavigationStack {
+            ScrollView {
                 VStack(spacing: 14) {
-                    if let copying = model.copying { CopyProgress(copying: copying).cardStyle() }
-                    if isOpen { if inside == nil { list } else { gallery(here) } } else if !seen.isEmpty || model.vaults.count > 1 {
-                        Button { Task { await open() } } label: { Label("Open the vault", systemImage: "faceid") }.buttonStyle(BigButton())
+                    header
+                    VStack(spacing: 14) {
+                        if let copying = model.copying { CopyProgress(copying: copying).cardStyle() }
+                        if isOpen { list } else if !seen.isEmpty || model.vaults.count > 1 {
+                            Button { Task { await open() } } label: { Label("Open the vault", systemImage: "faceid") }.buttonStyle(BigButton())
+                        }
+                        if waiting > 0, model.copying == nil { waitingCard(waiting) }
                     }
-                    if waiting > 0, model.copying == nil { waitingCard(waiting) }
+                    .padding(.horizontal, 16)
                 }
-                .padding(.horizontal, 16)
+                .padding(.bottom, 24)
             }
-            .padding(.bottom, 24)
+            .headerPage(Theme.deep)
+            .groundStyle()
+            .toolbar(.hidden, for: .navigationBar)
+            .ropeTabs()
+            // Real pages, so you can swipe back from the left edge.
+            .navigationDestination(item: $inside) { _ in vaultPage(here) }
         }
-        .headerPage(Theme.deep)
-        .groundStyle()
         // Keeps them out of the app switcher.
         .overlay { if isOpen, scenePhase != .active { Theme.deep.ignoresSafeArea() } }
-        .ropeTabs()
         .onAppear { model.syncVault() }
-        .onDisappear { if viewing == nil { close() } }
+        .onDisappear { close() }
         .onChange(of: scenePhase) {
             if scenePhase == .active { model.syncVault() } else if scenePhase == .background { close() }
         }
-        .fullScreenCover(item: $viewing) { VaultViewer(items: here, current: $0.id) }
-        .alert("Apple is keeping these locked", isPresented: $model.showUnlockHelp) {
+        // Shutting the vault keeps your ticks. Going back to the list of vaults doesn't.
+        .onChange(of: inside) { showing = .all; if inside == nil, isOpen { picks.ids = []; choosing = false } }
+        .alert("Apple is keeping these locked", isPresented: Binding(get: { model.showUnlockHelp && !model.isViewing }, set: { if !$0, !model.isViewing { model.showUnlockHelp = false } })) {
             Button("OK") {}
         } message: {
             Text("You can still look at them here. To unhide or delete them, use the Hidden album in the Photos app, or turn off Use Face ID in Settings › Apps › Photos › Albums and try again.")
@@ -63,7 +73,7 @@ struct VaultView: View {
             Button("OK") {}
         } message: { Text(problem ?? "") }
         .sheet(item: $moving) { moving in
-            VaultPicker(title: "Move \(moving.items.count.of("item")) to", note: nil, leaveOut: inside) { model.move(moving.items, to: $0); ticked = []; choosing = false }
+            VaultPicker(title: "Move \(moving.items.count.of("item")) to", note: nil, leaveOut: inside) { model.move(moving.items, to: $0); picks.ids = []; choosing = false }
         }
         .alert(isRenaming ? "Rename vault" : "New vault", isPresented: Binding(get: { naming != nil }, set: { if !$0 { naming = nil } })) {
             TextField("Name", text: $name)
@@ -80,7 +90,8 @@ struct VaultView: View {
         }
     }
 
-    private func close() { isOpen = false; inside = nil; choosing = false; ticked = []; viewing = nil; moving = nil; naming = nil }
+    /// Your ticks stay, because turning off Apple's lock means leaving the app.
+    private func close() { isOpen = false; inside = nil; choosing = false; checking = false; clearing = false; moving = nil; naming = nil }
 
     private var isRenaming: Bool { if case .rename = naming { true } else { false } }
 
@@ -98,7 +109,7 @@ struct VaultView: View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
             ForEach(model.vaults) { vault in
                 let items = model.items(in: vault.id)
-                Button { withAnimation { inside = vault.id } } label: {
+                Button { choosing = items.contains { picks.ids.contains($0.assetID) }; inside = vault.id } label: {
                     VaultCover(name: vault.name, count: items.count, photo: items.first { model.canShow($0.assetID) }?.assetID)
                 }
                 .buttonStyle(.plain)
@@ -134,17 +145,10 @@ struct VaultView: View {
     }
 
     private var header: some View {
-        let vault = model.vaults.first { $0.id == inside }
-        let count = inside.map { model.items(in: $0).count } ?? model.vault.count
+        let count = model.vault.count
         return VStack(spacing: 14) {
             HStack(spacing: 12) {
-                if inside != nil {
-                    Button { withAnimation { inside = nil; choosing = false; ticked = [] } } label: {
-                        Image(systemName: "chevron.left").font(.title2.bold()).frame(width: 44, height: 44).contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("All vaults")
-                }
-                Text(vault?.name ?? "Vault").font(Theme.display(.largeTitle)).lineLimit(1).minimumScaleFactor(0.6)
+                Text("Vault").font(Theme.display(.largeTitle)).lineLimit(1).minimumScaleFactor(0.6)
                 Spacer(minLength: 0)
             }
             if !isOpen {
@@ -164,46 +168,61 @@ struct VaultView: View {
         .headerStyle(Theme.deep, text: Theme.onDeep)
     }
 
-    @ViewBuilder private func gallery(_ items: [VaultItem]) -> some View {
-        let chosen = items.filter { ticked.contains($0.assetID) }
-        HStack {
-            if choosing {
-                Button(chosen.count == items.count ? "Untick all" : "Tick all") { ticked = chosen.count == items.count ? [] : Set(items.map(\.assetID)) }
-                    .font(.subheadline.bold()).tint(Theme.accent)
-            } else { Text("Tap one to see it full screen").font(.subheadline).foregroundStyle(Theme.quiet) }
-            Spacer()
-            Button(choosing ? "Done" : "Choose") { withAnimation { choosing.toggle() }; ticked = [] }
-                .font(.subheadline.bold()).tint(Theme.accent)
-            if !choosing {
-                Menu {
-                    Button("Rename", systemImage: "pencil") {
-                        guard let inside else { return }
-                        name = model.vaults.first { $0.id == inside }?.name ?? ""
-                        naming = .rename(inside)
-                    }
-                    if inside != Vault.main.id { Button("Remove vault", systemImage: "folder.badge.minus") { confirmRemove = true } }
-                    Button("Clear this list", systemImage: "minus.circle") { confirmClear = true }
-                } label: { RoundIcon(name: "ellipsis") }
-                    .accessibilityLabel("Vault options")
-            }
-        }
-        if choosing {
-            Button { moving = Moving(items: chosen) } label: { Label("Move \(chosen.count.formatted()) to another vault", systemImage: "arrow.right") }
-                .buttonStyle(BigButton()).disabled(chosen.isEmpty)
-            HStack(spacing: 10) {
-                Button { Task { await model.restore(chosen); ticked = []; await library.load() } } label: { Label("Unhide \(chosen.count.formatted())", systemImage: "eye.fill") }
-                Button { Task { await model.delete(chosen); ticked = [] } } label: { Label("Delete \(chosen.count.formatted())", systemImage: "trash.fill") }
-            }
-            .buttonStyle(BigButton(kind: .soft))
-            .disabled(chosen.isEmpty)
-        }
-        LazyVGrid(columns: columns, spacing: 6) {
-            ForEach(items) { item in
-                VaultTile(id: item.assetID, isChoosing: choosing, isTicked: ticked.contains(item.assetID)) {
-                    if !choosing { viewing = Viewing(id: item.assetID) } else if ticked.remove(item.assetID) == nil { ticked.insert(item.assetID) }
+    /// Just the photos. Everything else is under the three dots.
+    private func vaultPage(_ all: [VaultItem]) -> some View {
+        let count = inside.map { model.items(in: $0).count } ?? 0, items = all.filter { showing.has($0.duration) }
+        return ScrollView {
+            VStack(spacing: 14) {
+                if let copying = model.copying { CopyProgress(copying: copying).cardStyle() }
+                if items.isEmpty, count == 0 || !all.isEmpty { NothingHere(showing: $showing) }
+                PhotoGrid(photos: items.grid(items.map(\.assetID)), ticks: picks.ticks, isSelecting: choosing, isVault: true, actions: .vault, ticksWhenOpen: true) {
+                    // Ticked some while looking through them, so carry on choosing.
+                    if isOpen, !picks.ids.isEmpty { choosing = true }
                 }
+                .padding(.horizontal, -13)
+                if !items.isEmpty { Text(Self.count(items)).font(.footnote.weight(.semibold)).foregroundStyle(Theme.quiet).padding(.vertical, 10) }
+                if count > all.count, model.copying == nil { waitingCard(count - all.count) }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 16).padding(.bottom, 8)
+        }
+        .groundStyle()
+        .navigationTitle(model.vaults.first { $0.id == inside }?.name ?? "Vault")
+        .navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .bottom) { if choosing { VaultBar(items: items, picks: picks) { moving = Moving(items: $0) } } }
+        .sheet(isPresented: $clearing) { NavigationStack { ClearOnlyView(items: all, kept: keep) }.vaultCover() }
+        .sheet(isPresented: $checking) { NavigationStack { NotThemView(items: all, picks: notThem) }.vaultCover() }
+        .toolbar {
+            if choosing { ToolbarItem(placement: .topBarTrailing) { AllButton(ids: items.map(\.assetID), picks: picks) } }
+            ToolbarItem(placement: .topBarTrailing) { GridMenu(showing: $showing) { if !choosing { vaultTools(all) } } }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(choosing ? "Done" : "Select") { withAnimation { choosing.toggle() }; picks.ids = [] }.disabled(items.isEmpty && !choosing)
             }
         }
+    }
+
+    @ViewBuilder private func vaultTools(_ all: [VaultItem]) -> some View {
+        if !all.isEmpty {
+            Section {
+                Button("Keep clear ones…", systemImage: "wand.and.stars") { clearing = true }
+                Button("Find mistakes…", systemImage: "person.fill.xmark") { checking = true }
+            }
+        }
+        Menu("Edit vault", systemImage: "pencil") {
+            Button("Rename", systemImage: "character.cursor.ibeam") {
+                guard let inside else { return }
+                name = model.vaults.first { $0.id == inside }?.name ?? ""
+                naming = .rename(inside)
+            }
+            if inside != Vault.main.id { Button("Remove vault", systemImage: "folder.badge.minus") { confirmRemove = true } }
+            Button("Clear this list", systemImage: "minus.circle") { confirmClear = true }
+        }
+    }
+
+    /// Such as "77 photos, 1 video".
+    private static func count(_ items: [VaultItem]) -> String {
+        let videos = items.count { $0.duration != nil }, photos = items.count - videos
+        return [photos > 0 ? photos.of("photo") : nil, videos > 0 ? videos.of("video") : nil].compactMap { $0 }.joined(separator: ", ")
     }
 
     /// Hidden before Lasso kept copies, and Apple's lock is stopping it making them now.
@@ -227,15 +246,29 @@ struct VaultView: View {
     }
 }
 
+private extension View {
+    /// Keeps a window over the vault out of the app switcher.
+    func vaultCover() -> some View { modifier(VaultCovered()) }
+}
+
+private struct VaultCovered: ViewModifier {
+    @Environment(\.scenePhase) private var scenePhase
+    func body(content: Content) -> some View {
+        content.overlay { if scenePhase != .active { Theme.deep.ignoresSafeArea() } }
+    }
+}
+
 /// How far along the private copies are.
 struct CopyProgress: View {
     let copying: AppModel.Copying
+    /// Just the numbers, for above the buttons.
+    var isShort = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Saving copies for the vault, \(copying.done.formatted()) of \(copying.total.formatted())").font(.subheadline.bold())
+            Text("Saving to the vault, \(copying.done.formatted()) of \(copying.total.formatted())").font(.subheadline.bold())
             ProgressView(value: Double(copying.done), total: Double(max(1, copying.total))).tint(Theme.accent)
-            Text("Keep Lasso open until this finishes. Photos kept in iCloud take longer.").font(.footnote).foregroundStyle(Theme.quiet)
+            if !isShort { Text("You can keep hiding more while this runs. Keep Lasso open, then iOS asks you to confirm once at the end.").font(.footnote).foregroundStyle(Theme.quiet) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -322,89 +355,63 @@ struct VaultPicker: View {
     private func choose(_ id: Vault.ID) { dismiss(); pick(id) }
 }
 
-private struct VaultTile: View {
-    let id: String
-    let isChoosing: Bool, isTicked: Bool
-    let tap: () -> Void
-    @State private var image: UIImage?
-
-    var body: some View {
-        Button(action: tap) {
-            Color.gray.opacity(0.2)
-                .overlay { if let image { Image(uiImage: image).resizable().scaledToFill() } }
-                .aspectRatio(1, contentMode: .fill)
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-                .overlay { if isTicked { RoundedRectangle(cornerRadius: 11.5).rope(5).padding(2.5) } }
-                .overlay(alignment: .topTrailing) {
-                    if isChoosing {
-                        Image(systemName: isTicked ? "checkmark.circle.fill" : "circle").font(.title2)
-                            .foregroundStyle(isTicked ? Theme.onBrand : .white, isTicked ? Theme.brand : .white)
-                            .shadow(radius: 2).padding(6)
-                    }
-                }
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Photo")
-        .accessibilityAddTraits(isTicked ? .isSelected : [])
-        .task(id: id) {
-            if let copy = await VaultCopies.image(id, side: 400) { image = copy } else { image = await AssetThumbnail.load(id, side: 400) }
-        }
-    }
-}
-
-/// One photo at a time, full screen. Swipe for the next, pinch to look closer.
-private struct VaultViewer: View {
+/// Stays at the bottom, however far down you've scrolled. On its own, so ticking a photo doesn't redraw the whole vault.
+private struct VaultBar: View {
     let items: [VaultItem]
-    @State var current: String?
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.scenePhase) private var scenePhase
+    let picks: Picks
+    let move: ([VaultItem]) -> Void
+    @Environment(AppModel.self) private var model
+    @Environment(Library.self) private var library
 
     var body: some View {
-        let place = items.firstIndex { $0.assetID == current }
-        ScrollView(.horizontal) {
-            LazyHStack(spacing: 0) {
-                ForEach(items, id: \.assetID) { VaultPhoto(id: $0.assetID).containerRelativeFrame(.horizontal) }
-            }
-            .scrollTargetLayout()
-        }
-        .scrollTargetBehavior(.paging)
-        .scrollPosition(id: $current)
-        .scrollIndicators(.hidden)
-        .background(.black)
-        .ignoresSafeArea()
-        .overlay(alignment: .topTrailing) {
-            Button { dismiss() } label: {
-                Image(systemName: "xmark").font(.headline).foregroundStyle(.white).frame(width: 44, height: 44).background(.black.opacity(0.5), in: Circle())
-            }
-            .padding(.horizontal, 16).accessibilityLabel("Close")
-        }
-        .overlay(alignment: .bottom) {
-            if let place {
-                VStack(spacing: 2) {
-                    if let taken = items[place].taken { Text(taken.formatted(date: .long, time: .shortened)).font(.subheadline.bold()) }
-                    Text("\((place + 1).formatted()) of \(items.count.formatted())").font(.footnote)
+        let chosen = items.filter { picks.ids.contains($0.assetID) }
+        VStack(spacing: 10) {
+            Text(chosen.isEmpty ? "Tap photos to tick them, or slide across several" : "\(chosen.count.formatted()) ticked").font(.system(.subheadline, weight: .heavy)).foregroundStyle(Theme.quiet)
+            if !chosen.isEmpty {
+                HStack(spacing: 8) {
+                    Button {
+                        Task { picks.ids.subtract(await model.restore(chosen)); await library.load() }
+                    } label: { Label("Unhide", systemImage: "eye.fill") }
+                        .buttonStyle(BigButton()).accessibilityLabel("Unhide \(chosen.count)")
+                    Button { move(chosen) } label: { Label("Move", systemImage: "arrow.right") }
+                        .buttonStyle(BigButton(kind: .soft)).accessibilityLabel("Move \(chosen.count) to another vault")
+                    Button { Task { await model.delete(chosen); picks.ids.formIntersection(model.vaultIDs) } } label: { Label("Delete", systemImage: "trash.fill") }
+                        .buttonStyle(BigButton(kind: .soft)).accessibilityLabel("Delete \(chosen.count)")
                 }
-                .foregroundStyle(.white).padding(.horizontal, 16).padding(.vertical, 8).background(.black.opacity(0.5), in: Capsule())
             }
         }
-        .overlay { if scenePhase != .active { Theme.deep.ignoresSafeArea() } }
+        .frame(maxWidth: .infinity)
+        .barStyle()
     }
 }
 
-private struct VaultPhoto: View {
+/// A vault photo in the preview you get by holding one.
+struct VaultPhoto: View {
     let id: String
+    let isShowing: Bool
+    /// Starts a video straight away.
+    var playsAtOnce = false
     @State private var image: UIImage?
     @State private var failed = false
+    @State private var player: AVPlayer?
     @GestureState private var zoom = MagnifyGesture.Value?.none
 
     var body: some View {
         ZStack {
             Color.black
-            if let image {
+            if let player {
+                // Clear of the close button and the date.
+                VideoPlayer(player: player).padding(.top, 120).padding(.bottom, 180).onDisappear { player.pause() }
+            } else if let image {
                 Image(uiImage: image).resizable().scaledToFit()
                     .scaleEffect(max(1, zoom?.magnification ?? 1), anchor: zoom?.startAnchor ?? .center)
                     .animation(.snappy, value: zoom == nil)
+                if let movie = VaultCopies.movie(id) {
+                    Button { player = AVPlayer(url: movie); player?.play() } label: {
+                        Image(systemName: "play.fill").font(.largeTitle).foregroundStyle(.white).frame(width: 84, height: 84).background(.black.opacity(0.5), in: Circle())
+                    }
+                    .accessibilityLabel("Play video")
+                }
             } else if failed {
                 Label("Couldn't open this one", systemImage: "photo").foregroundStyle(.white)
             } else { ProgressView().tint(.white) }
@@ -412,9 +419,11 @@ private struct VaultPhoto: View {
         .contentShape(Rectangle())
         .gesture(MagnifyGesture().updating($zoom) { value, state, _ in state = value })
         .task(id: id) {
+            if playsAtOnce, let movie = VaultCopies.movie(id) { player = AVPlayer(url: movie); player?.play() }
             if let copy = await VaultCopies.image(id, side: 2000) { image = copy } else { image = await AssetThumbnail.load(id, side: 1400) }
             failed = image == nil
         }
-        .accessibilityElement().accessibilityLabel("Photo")
+        .onChange(of: isShowing) { if !isShowing { player?.pause() } }
+        .accessibilityElement(children: .contain).accessibilityLabel(VaultCopies.movie(id) == nil ? "Photo" : "Video")
     }
 }
