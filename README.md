@@ -21,7 +21,7 @@ The people in these screenshots are drawings, not real people.
 - **Sort:** browse places by country or search for one, or pick a date on a calendar. Put photos into albums.
 - **Files:** finds big, old and duplicate files in folders you choose. It can sort them into folders, and shows you the plan first.
 - **Vault:** hides photos from your camera roll behind Face ID, with separate vaults for different people. Look through them like a normal photo library. If some were hidden by mistake, it helps you find them and asks before unhiding any.
-- **Viewing photos:** a full-screen viewer for photos and videos. Swipe down to close, swipe up for details. In the grids, zoom in or out, slide to select several, and show only photos or only videos.
+- **Viewing photos:** a full-screen viewer for photos and videos. Swipe down to close, swipe up for details. In the grids, pinch to zoom in or out, slide to select several, and show only photos or only videos.
 
 Lasso only deletes what you choose, and iOS asks you to confirm before any photo goes.
 

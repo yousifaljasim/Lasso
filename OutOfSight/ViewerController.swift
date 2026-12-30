@@ -39,6 +39,8 @@ final class ViewerController: UIViewController, UIPageViewControllerDataSource, 
         pager.dataSource = self; pager.delegate = self
         pager.setViewControllers([make(state.current)], direction: .forward, animated: false)
 
+        // Two fingers are for zooming, not turning the page.
+        for part in pager.view.subviews { (part as? UIScrollView)?.panGestureRecognizer.maximumNumberOfTouches = 1 }
         down.delegate = self; down.maximumNumberOfTouches = 1
         edge.delegate = self; edge.edges = .left
         let twice = UITapGestureRecognizer(target: self, action: #selector(tappedTwice)), once = UITapGestureRecognizer(target: self, action: #selector(tapped))
@@ -146,6 +148,11 @@ final class ViewerController: UIViewController, UIPageViewControllerDataSource, 
 
     @objc private func tapped() { setBars(!state.showsBars) }
     @objc private func tappedTwice(_ tap: UITapGestureRecognizer) { if let page { page.doubleTapped(at: tap.location(in: page.view)) } }
+    /// A pinch takes over from a swipe down that had only just begun.
+    func startedZooming() {
+        if isLifted { down.isEnabled = false; down.isEnabled = true }
+        hideBars()
+    }
     func hideBars() { if state.showsBars { setBars(false) } }
 
     /// White around the photo with the buttons showing, black without, as in Apple's Photos.
@@ -169,6 +176,8 @@ final class ViewerController: UIViewController, UIPageViewControllerDataSource, 
         let speed = down.velocity(in: view)
         return !page.isZoomed && abs(speed.y) > abs(speed.x)
     }
+
+    func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { gesture === down && other is UIPinchGestureRecognizer }
 
     /// Paging waits until it's clear you aren't swiping down or going back.
     func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {

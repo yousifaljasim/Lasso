@@ -19,6 +19,7 @@ struct SlideToSelect: UIViewRepresentable {
     let ticks: Ticks
     let isOn: Bool
     let finder: GridFinder
+    let zoom: GridZoom
 
     func makeUIView(context: Context) -> Backing {
         let view = Backing()
@@ -31,6 +32,10 @@ struct SlideToSelect: UIViewRepresentable {
     func updateUIView(_ view: Backing, context: Context) {
         context.coordinator.settings = self
         context.coordinator.order = sections.flatMap { $0 }
+        zoom.sections = sections.map(\.count)
+        zoom.header = header
+        // Once the new photos are laid out.
+        DispatchQueue.main.async { zoom.look() }
     }
 
     func makeCoordinator() -> Slider { Slider(self) }
@@ -40,6 +45,10 @@ struct SlideToSelect: UIViewRepresentable {
         override func didMoveToWindow() {
             super.didMoveToWindow()
             slider?.attach()
+        }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            DispatchQueue.main.async { [weak self] in self?.slider?.settings.zoom.look() }
         }
     }
 
@@ -69,59 +78,41 @@ struct SlideToSelect: UIViewRepresentable {
                 scroll?.removeGestureRecognizer(pan)
                 scroll = nil
                 stop()
+                if let view { settings.zoom.attach(view, to: nil) }
                 return
             }
             var parent = view?.superview
             while let here = parent, !(here is UIScrollView) { parent = here.superview }
-            guard let found = parent as? UIScrollView, found !== scroll else { return }
+            guard let view, let found = parent as? UIScrollView, found !== scroll else { return }
+            settings.zoom.attach(view, to: found)
             scroll = found
             found.addGestureRecognizer(pan)
         }
 
         // MARK: Which photo
 
+        private func layout(in view: UIView) -> GridLayout {
+            GridLayout(sections: settings.sections.map(\.count), header: settings.header, gap: settings.gap, width: view.bounds.width, columns: settings.perRow)
+        }
+
         /// The nearest photo to a point in the grid, counting from the first.
         private func index(at point: CGPoint) -> Int? {
             guard let view, !order.isEmpty else { return nil }
-            let gap = settings.gap, columns = settings.perRow
-            let size = (view.bounds.width - gap * CGFloat(columns - 1)) / CGFloat(columns)
-            let column = min(columns - 1, max(0, Int(point.x / (size + gap))))
-            var top: CGFloat = 0, passed = 0
-            for section in settings.sections where !section.isEmpty {
-                if let header = settings.header { top += header + gap }
-                let rows = (section.count + columns - 1) / columns, height = CGFloat(rows) * (size + gap)
-                if point.y < top + height {
-                    let row = max(0, Int((point.y - top) / (size + gap)))
-                    return passed + min(section.count - 1, row * columns + column)
-                }
-                top += height
-                passed += section.count
-            }
-            return order.count - 1
+            return layout(in: view).index(at: point).map { min($0, order.count - 1) }
         }
 
         /// Where a photo is on the screen, scrolling to it first if it's out of sight.
         func frame(of id: String) -> CGRect? {
             guard let view, view.window != nil, let scroll else { return nil }
-            let gap = settings.gap, columns = settings.perRow
-            let size = (view.bounds.width - gap * CGFloat(columns - 1)) / CGFloat(columns)
-            var top: CGFloat = 0
-            for section in settings.sections where !section.isEmpty {
-                if let header = settings.header { top += header + gap }
-                if let place = section.firstIndex(of: id) {
-                    let spot = CGRect(x: CGFloat(place % columns) * (size + gap), y: top + CGFloat(place / columns) * (size + gap), width: size, height: size)
-                    let inside = view.convert(spot, to: scroll), insets = scroll.adjustedContentInset
-                    let highest = scroll.contentOffset.y + insets.top, lowest = scroll.contentOffset.y + scroll.bounds.height - insets.bottom
-                    if inside.minY < highest || inside.maxY > lowest {
-                        let end = max(-insets.top, scroll.contentSize.height + insets.bottom - scroll.bounds.height)
-                        let middle = inside.midY - (scroll.bounds.height + insets.top - insets.bottom) / 2
-                        scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: min(end, max(-insets.top, middle))), animated: false)
-                    }
-                    return view.convert(spot, to: nil)
-                }
-                top += CGFloat((section.count + columns - 1) / columns) * (size + gap)
+            guard let place = order.firstIndex(of: id), let spot = layout(in: view).frame(of: place) else { return nil }
+            let inside = view.convert(spot, to: scroll), insets = scroll.adjustedContentInset
+            let highest = scroll.contentOffset.y + insets.top, lowest = scroll.contentOffset.y + scroll.bounds.height - insets.bottom
+            if inside.minY < highest || inside.maxY > lowest {
+                let end = max(-insets.top, scroll.contentSize.height + insets.bottom - scroll.bounds.height)
+                let middle = inside.midY - (scroll.bounds.height + insets.top - insets.bottom) / 2
+                scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: min(end, max(-insets.top, middle))), animated: false)
             }
-            return nil
+            return view.convert(spot, to: nil)
         }
 
         // MARK: Sliding

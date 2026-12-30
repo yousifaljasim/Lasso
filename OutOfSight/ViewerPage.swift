@@ -68,7 +68,7 @@ final class ViewerPage: UIViewController, UIScrollViewDelegate {
     required init?(coder: NSCoder) { fatalError() }
 
     /// The small picture from the grid, if it's still around.
-    static func small(_ id: String) -> UIImage? { [600, 320, 200].lazy.compactMap { Thumbs.cached(id, side: $0) }.first }
+    static func small(_ id: String) -> UIImage? { Thumbs.rough(id) }
 
     private var isVideo: Bool { isVault ? VaultCopies.movie(id) != nil : asset?.mediaType == .video }
     var isZoomed: Bool { scroll.zoomScale > scroll.minimumZoomScale + 0.01 }
@@ -161,20 +161,20 @@ final class ViewerPage: UIViewController, UIScrollViewDelegate {
         guard let size = picture.image?.size, size.width > 0, size.height > 0, view.bounds.width > 0 else { return }
         scroll.zoomScale = 1
         let fitted = AVMakeRect(aspectRatio: size, insideRect: view.bounds).size
-        content.frame = CGRect(origin: .zero, size: fitted)
+        content.bounds.size = fitted
         scroll.contentSize = fitted
         centre()
     }
 
     private func centre() {
+        // Moves the photo, not the edges you can scroll to, so it doesn't jump mid-pinch.
         let space = scroll.bounds.size, size = scroll.contentSize
-        let side = max(0, (space.width - size.width) / 2), top = max(0, (space.height - size.height) / 2)
-        scroll.contentInset = UIEdgeInsets(top: top, left: side, bottom: top, right: side)
+        content.center = CGPoint(x: max(space.width, size.width) / 2, y: max(space.height, size.height) / 2)
     }
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { picture.image == nil ? nil : content }
     func scrollViewDidZoom(_ scrollView: UIScrollView) { centre() }
-    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) { state.controller?.hideBars() }
+    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) { state.controller?.startedZooming() }
 
     func unzoom() { scroll.setZoomScale(1, animated: false) }
 

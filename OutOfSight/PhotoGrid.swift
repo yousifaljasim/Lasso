@@ -60,10 +60,11 @@ struct PhotoGrid: View {
     var ticksWhenOpen = false
     /// After you close a photo.
     var closed: () -> Void = {}
-    @AppStorage(GridStyle.perRow) private var perRow = 3
+    @AppStorage(GridStyle.perRow) private var saved = 3
     @AppStorage(GridStyle.oldestFirst) private var oldestFirst = false
     @State private var looking: OpenPhoto?
     @State private var finder = GridFinder()
+    @State private var zoom = GridZoom()
 
     struct Month: Identifiable, Equatable {
         let id: Date
@@ -74,28 +75,19 @@ struct PhotoGrid: View {
     static let gap: CGFloat = 3, headerHeight: CGFloat = 46
 
     var body: some View {
-        let months = months
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: Self.gap), count: perRow), spacing: Self.gap) {
-            ForEach(months) { month in
-                Section {
-                    ForEach(month.photos) { photo in
-                        PhotoCell(photo: photo, ticks: ticks, isSelecting: isSelecting, isVault: isVault, perRow: perRow, caption: caption?(photo.id), still: still?(photo.id)) { play in
-                            show(photo.id, play, in: months)
-                        }
-                    }
-                } header: {
-                    if byDate { MonthHeader(month: month, ticks: ticks, isSelecting: isSelecting).frame(height: Self.headerHeight) }
-                }
+        let months = months, perRow = zoom.columns
+        GridCells(months: months, all: months.flatMap(\.photos), hasTitles: byDate, zoom: zoom) { month in
+            MonthHeader(month: month, ticks: ticks, isSelecting: isSelecting, zoom: zoom)
+        } cell: { photo in
+            PhotoCell(photo: photo, ticks: ticks, isSelecting: isSelecting, isVault: isVault, perRow: perRow, zoom: zoom, caption: caption?(photo.id), still: still?(photo.id)) { play in
+                show(photo.id, play, in: months)
             }
         }
+        .modifier(GridStretch(zoom: zoom))
         .background {
-            SlideToSelect(sections: months.map { $0.photos.map(\.id) }, header: byDate ? Self.headerHeight : nil, perRow: perRow, gap: Self.gap, ticks: ticks, isOn: isSelecting, finder: finder)
+            SlideToSelect(sections: months.map { $0.photos.map(\.id) }, header: byDate ? Self.headerHeight : nil, perRow: perRow, gap: Self.gap, ticks: ticks, isOn: isSelecting, finder: finder, zoom: zoom)
         }
-        .simultaneousGesture(MagnifyGesture().onEnded { pinch in
-            guard let now = GridStyle.choices.firstIndex(of: perRow) else { perRow = 3; return }
-            let next = pinch.magnification > 1.2 ? now - 1 : pinch.magnification < 0.8 ? now + 1 : now
-            if GridStyle.choices.indices.contains(next) { withAnimation(.snappy) { perRow = GridStyle.choices[next] } }
-        })
+        .onChange(of: saved) { zoom.follow(saved) }
         .viewer($looking, isVault: isVault, actions: isSelecting ? .none : actions, ticks: isSelecting || ticksWhenOpen ? ticks : nil) { finder.frame(of: $0) }
         .onChange(of: looking == nil) { if looking == nil { closed() } }
     }
@@ -123,10 +115,64 @@ struct PhotoGrid: View {
     }
 }
 
+/// Draws the photos on screen and just around it.
+private struct GridCells<Title: View, Cell: View>: View {
+    let months: [PhotoGrid.Month]
+    let all: [GridPhoto]
+    let hasTitles: Bool
+    let zoom: GridZoom
+    @ViewBuilder let title: (PhotoGrid.Month) -> Title
+    @ViewBuilder let cell: (GridPhoto) -> Cell
+
+    private struct Spot<Value>: Identifiable {
+        let id: AnyHashable
+        let place: Int
+        let section: Int
+        let value: Value
+    }
+
+    var body: some View {
+        let window = zoom.window, blend = zoom.blend
+        let ends = months.reduce(into: [Int]()) { $0.append(($0.last ?? 0) + $1.photos.count) }
+        let photos = window.photos.clamped(to: 0..<all.count).map { Spot(id: all[$0].id, place: $0, section: section(of: $0, ends), value: all[$0]) }
+        let titles = hasTitles ? window.titles.filter(months.indices.contains).map { Spot(id: months[$0].id, place: $0, section: $0, value: months[$0]) } : []
+        let old = blend?.old.filter { months.indices.contains($0.section) } ?? []
+        let grounds = blend == nil ? [] : Set(photos.map(\.section) + old.map(\.section)).sorted()
+        GridPlacement(sections: months.map(\.photos.count), header: hasTitles ? PhotoGrid.headerHeight : nil, columns: zoom.columns) {
+            ForEach(grounds, id: \.self) { section in
+                Theme.ground.allowsHitTesting(false).modifier(GridSlide(zoom: zoom, section: section, piece: .ground))
+                    .layoutValue(key: GridPlacement.Place.self, value: .ground(section))
+            }
+            ForEach(titles) { spot in
+                title(spot.value).frame(height: PhotoGrid.headerHeight).modifier(GridSteady(zoom: zoom))
+                    .background { if blend != nil { Theme.ground } }
+                    .modifier(GridSlide(zoom: zoom, section: spot.section, piece: .title))
+                    .layoutValue(key: GridPlacement.Place.self, value: .title(spot.place))
+            }
+            ForEach(photos) { spot in
+                cell(spot.value).modifier(GridSlide(zoom: zoom, section: spot.section, piece: .photo))
+                    .layoutValue(key: GridPlacement.Place.self, value: .photo(spot.place))
+            }
+            ForEach(old) { rows in
+                GridOldRows(old: rows, zoom: zoom).modifier(GridSlide(zoom: zoom, section: rows.section, piece: .old))
+                    .layoutValue(key: GridPlacement.Place.self, value: .old(rows.frame))
+            }
+        }
+    }
+
+    /// Which month a photo is in, given where each month ends.
+    private func section(of place: Int, _ ends: [Int]) -> Int {
+        var low = 0, high = ends.count - 1
+        while low < high { let middle = (low + high) / 2; if ends[middle] > place { high = middle } else { low = middle + 1 } }
+        return max(0, low)
+    }
+}
+
 private struct MonthHeader: View {
     let month: PhotoGrid.Month
     let ticks: Ticks
     let isSelecting: Bool
+    let zoom: GridZoom
 
     var body: some View {
         HStack(alignment: .lastTextBaseline) {
@@ -134,7 +180,7 @@ private struct MonthHeader: View {
             Spacer()
             if isSelecting {
                 let all = month.photos.allSatisfy { ticks.has($0.id) }
-                Button(all ? "Untick" : "Tick all") { ticks.set(month.photos.map(\.id), !all, true) }
+                Button(all ? "Untick" : "Tick all") { if !zoom.ignoresTaps { ticks.set(month.photos.map(\.id), !all, true) } }
                     .font(.subheadline.bold()).tint(Theme.accent).fixedSize()
                     .accessibilityLabel("\(all ? "Untick" : "Tick") all in \(month.title)")
             }
@@ -150,6 +196,7 @@ struct PhotoCell: View {
     let isSelecting: Bool
     var isVault = false
     var perRow = 3
+    var zoom: GridZoom?
     var caption: String?
     var still: Data?
     let open: (_ play: Bool) -> Void
@@ -178,11 +225,14 @@ struct PhotoCell: View {
                 .padding(isSmall ? 3 : 6)
             }
             .contentShape(Rectangle())
-            .onTapGesture { if isSelecting { ticks.set([photo.id], !ticks.has(photo.id), true) } else { open(false) } }
+            .onTapGesture {
+                if zoom?.ignoresTaps == true { return }
+                if isSelecting { ticks.set([photo.id], !ticks.has(photo.id), true) } else { open(false) }
+            }
             .overlay(alignment: .bottomLeading) {
                 if let duration = photo.duration {
                     // Plays it without ticking it.
-                    Button { open(true) } label: {
+                    Button { if zoom?.ignoresTaps != true { open(true) } } label: {
                         Group {
                             if isSmall { Image(systemName: "play.fill") } else { Label(VideoLength.text(duration), systemImage: "play.fill") }
                         }
@@ -253,7 +303,7 @@ struct GridMenu<Extra: View>: View {
     /// Stays open, so you can tap it a few times.
     private func zoom(_ name: String, _ icon: String, by step: Int) -> some View {
         let next = (GridStyle.choices.firstIndex(of: perRow) ?? 1) + step
-        return Button(name, systemImage: icon) { withAnimation(.snappy) { perRow = GridStyle.choices[next] } }
+        return Button(name, systemImage: icon) { perRow = GridStyle.choices[next] }
             .disabled(!GridStyle.choices.indices.contains(next))
             .menuActionDismissBehavior(.disabled)
     }

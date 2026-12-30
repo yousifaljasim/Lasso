@@ -205,7 +205,7 @@ struct AssetThumbnail: View {
     var body: some View {
         let source = Source(id: assetID, still: still, side: side)
         Color.gray.opacity(0.2)
-            .overlay { if let image = image ?? (still == nil ? Thumbs.cached(assetID, side: side) : nil) { Image(uiImage: image).resizable().scaledToFill() } }
+            .overlay { if let image = image ?? (still == nil ? Thumbs.cached(assetID, side: side) ?? Thumbs.rough(assetID) : nil) { Image(uiImage: image).resizable().scaledToFill() } }
             .clipped()
             // This runs again each time it scrolls back into view, so it keeps what it already has.
             .task(id: source) {

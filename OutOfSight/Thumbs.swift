@@ -11,6 +11,9 @@ enum Thumbs {
 
     static func cached(_ id: String, side: CGFloat) -> UIImage? { cache.object(forKey: "\(id) \(Int(side))" as NSString) }
 
+    /// Any size of it, to show while the right one loads.
+    static func rough(_ id: String) -> UIImage? { [600, 320, 200].lazy.compactMap { cached(id, side: $0) }.first }
+
     static func keep(_ image: UIImage, _ id: String, side: CGFloat) {
         cache.setObject(image, forKey: "\(id) \(Int(side))" as NSString, cost: Int(image.size.width * image.size.height * image.scale * image.scale * 4))
     }
